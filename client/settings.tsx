@@ -10,6 +10,7 @@ import {
   machinesSettings,
   type Machine,
 } from "../shared/pressure";
+import { SidebarToggle } from "./sidebar-toggle";
 
 function problem(machine: Machine): string | null {
   if (machine.mode === "ssh" && !SSH_HOST.test(machine.sshHost)) {
@@ -19,7 +20,7 @@ function problem(machine: Machine): string | null {
   return null;
 }
 
-export function ConnectionSettingsScreen({ theme, layout }: PluginSurfaceProps) {
+function MachinesForm({ theme, layout }: PluginSurfaceProps) {
   const settings = useSettings(machinesSettings);
   const [draft, setDraft] = useState<Machine[] | null>(null);
   const saved = settings.status === "ready" ? settings.values.machines : null;
@@ -209,5 +210,14 @@ export function ConnectionSettingsScreen({ theme, layout }: PluginSurfaceProps) 
         </Pressable>
       </View>
     </ScrollView>
+  );
+}
+
+export function ConnectionSettingsScreen(props: PluginSurfaceProps) {
+  return (
+    <View style={{ flex: 1 }}>
+      <SidebarToggle />
+      <MachinesForm {...props} />
+    </View>
   );
 }

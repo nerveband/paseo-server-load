@@ -18,7 +18,7 @@ It was built for a 16 GB M1 Pro that runs a Paseo daemon with a dozen or more Oh
 | `tools/server-pressure` | The command. It checks memory, answers the wait gate, runs the watchdog, and turns features on or off. Python 3.9 or later, no extra packages. |
 | `tools/install.sh` | Links the command into `~/.local/bin`, adds the Oh My Pi extension if `omp` is installed, and starts the watchdog. `--remove` undoes it. |
 | `tools/pressure-gate.ts` | Oh My Pi extension. It checks the gate before starting subagents, before Paseo `create_agent` calls, and before heavy shell commands. |
-| everything else | The Paseo plugin: the **Server Load** sidebar row, a Command Center action, and a settings screen. |
+| everything else | The Paseo plugin: an optional **Server Load** sidebar row (off by default; **Show in sidebar** in its settings), a Command Center action, and a settings screen. |
 
 ## Install
 

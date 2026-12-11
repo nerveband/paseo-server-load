@@ -1,9 +1,12 @@
-import type { PluginClientContext, PluginSidebarItemProps } from "@getpaseo/plugin/client";
+import { useSettings, type PluginClientContext, type PluginSidebarItemProps } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { MainSurface } from "./client/main";
+import { sidebarSettings } from "./shared/sidebar";
 import { ConnectionSettingsScreen } from "./client/settings";
 
 function ServerLoadItem({ currentScreen, openScreen }: PluginSidebarItemProps) {
+  const settings = useSettings(sidebarSettings);
+  if (settings.status !== "ready" || !settings.values.showInSidebar) return null;
   return (
     <SidebarRow
       icon="Activity"

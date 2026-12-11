@@ -7,6 +7,7 @@ import {
   restoreArchivedAgent,
   setPressureFeatures,
 } from "./shared/pressure";
+import { sidebarSettings } from "./shared/sidebar";
 
 export default function contribute(server: PluginServerContext) {
   const handlers = createHandlers(server.registerSettings(machinesSettings));
@@ -14,5 +15,6 @@ export default function contribute(server: PluginServerContext) {
   server.handle(setPressureFeatures, handlers.set);
   server.handle(getArchivedAgents, handlers.archived);
   server.handle(restoreArchivedAgent, handlers.restore);
+  server.registerSettings(sidebarSettings);
   return () => {};
 }
