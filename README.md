@@ -41,6 +41,8 @@ server-pressure status
 
 `install.sh` links `~/.local/bin/server-pressure`, links the Oh My Pi extension into `~/.omp/agent/extensions/` if `omp` is installed, and adds a launchd job (`io.github.nerveband.server-pressure`) that runs the watchdog every minute. It doesn't need `sudo`.
 
+macOS privacy rules stop the built-in Python, when launchd runs it, from reading external disks, so the daily disk snapshot would list folders there as "could not size". To fix that, run the watchdog with a Python that has Full Disk Access (System Settings → Privacy & Security → Full Disk Access): `SERVER_PRESSURE_PYTHON=/path/to/python3 tools/install.sh`. Programs the watchdog starts, like `du`, inherit that access. Re-running `install.sh` without the variable keeps the interpreter already installed. Prefer a Python whose path doesn't change on upgrade (for example a pyenv version): Full Disk Access is tied to the file, so a Homebrew upgrade to a new version folder loses it.
+
 To install on a Mac you reach over SSH, run the same two lines there, or run this from your own Mac:
 
 ```bash

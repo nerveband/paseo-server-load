@@ -3,6 +3,9 @@
 #   tools/install.sh            link the command, add the omp extension if omp is installed,
 #                               and load the watchdog (runs every 60 seconds)
 #   tools/install.sh --remove   unload the watchdog, resume paused jobs, remove the links
+# SERVER_PRESSURE_PYTHON=/path/to/python3 picks the interpreter launchd runs the watchdog with
+# (default /usr/bin/python3). Use one that has Full Disk Access so disklog can size external disks;
+# re-running without it keeps the interpreter the installed job already uses.
 set -Eeuo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 label=io.github.nerveband.server-pressure
@@ -35,6 +38,16 @@ PY
   exit 0
 fi
 
+python="${SERVER_PRESSURE_PYTHON:-}"
+if [[ -z "$python" && -f "$plist" ]]; then
+  python="$(plutil -extract ProgramArguments.0 raw -o - "$plist" 2>/dev/null || true)"
+fi
+python="${python:-/usr/bin/python3}"
+if ! "$python" -c 'import sys; sys.exit(sys.version_info < (3, 9))' 2>/dev/null; then
+  echo "$python is not Python 3.9 or later" >&2
+  exit 1
+fi
+
 mkdir -p "$HOME/.local/bin" "$HOME/Library/LaunchAgents"
 chmod +x "$here/server-pressure"
 ln -sf "$here/server-pressure" "$bin"
@@ -65,7 +78,7 @@ cat >"$plist" <<PLIST
 	<string>$label</string>
 	<key>ProgramArguments</key>
 	<array>
-		<string>/usr/bin/python3</string>
+		<string>$python</string>
 		<string>$bin</string>
 		<string>watchdog</string>
 	</array>
@@ -90,5 +103,5 @@ PLIST
 plutil -lint "$plist" >/dev/null
 launchctl bootout "$domain/$label" 2>/dev/null || true
 launchctl bootstrap "$domain" "$plist"
-echo "watchdog loaded: $label"
+echo "watchdog loaded: $label (python: $python)"
 "$bin" status

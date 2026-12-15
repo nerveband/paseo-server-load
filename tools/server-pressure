@@ -1034,7 +1034,8 @@ def cmd_disklog(args):
         per = "%.2f" % (r["gb"] / r["threads"]) if r["threads"] else "-"
         print("  %8.1f %8d %8d %10s  %s (%s)" % (r["gb"], r["threads"], r["threads_30d"], per, r["path"], r["group"]))
     if last.get("unreadable"):
-        print("\ncould not size (check the log; launchd jobs may need Full Disk Access for external disks): "
+        print("\ncould not size (check the log; for external disks, reinstall with SERVER_PRESSURE_PYTHON set "
+              "to a Python that has Full Disk Access): "
               + ", ".join(last["unreadable"]))
     if summary["grew_most"]:
         print("\ngrew most since the first snapshot:")
