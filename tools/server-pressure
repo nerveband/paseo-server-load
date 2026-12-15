@@ -7,13 +7,16 @@
                                              exit 0 = go, 75 = still blocked after max-wait
   server-pressure watchdog                   one launchd tick: sample, pause/resume heavy
                                              jobs, reap known orphans, archive idle agents
-  server-pressure off [all|gate|pause|reap|archive ...]
-  server-pressure on  [all|gate|pause|reap|archive ...]
+  server-pressure off [all|gate|pause|reap|archive|memlog ...]
+  server-pressure on  [all|gate|pause|reap|archive|memlog ...]
                                              switch features off or back on (default: all).
                                              gate = omp/agent waiting, pause = SIGSTOP heavy jobs,
                                              reap = kill leftover test browsers and dev servers,
-                                             archive = auto-archive idle Paseo subagents.
+                                             archive = auto-archive idle Paseo subagents,
+                                             memlog = log each agent's memory, CPU and GPU every
+                                             tick (off by default and not part of `all`).
                                              Sampling and `status` keep working while off.
+  server-pressure memlog [--json]            per-agent memory, CPU and GPU summary from the memlog
   server-pressure archived [--json] [--limit N]   agents the watchdog archived, newest first
   server-pressure restore <agent-id>         unarchive and reload one (no prompt is sent)
   server-pressure config                     effective settings and where they came from
@@ -27,6 +30,7 @@ spawn = new agents or subagents; heavy = renders, ML, builds, test suites.
   green  → spawn waits above SPAWN_CAP_GREEN
 """
 import calendar
+import ctypes
 import glob
 import json
 import os
@@ -43,7 +47,11 @@ STATE_DIR = os.path.join(HOME, ".local/state/server-pressure")
 STATE = os.path.join(STATE_DIR, "state.json")
 SWITCHES = os.path.join(STATE_DIR, "switches.json")
 LEDGER = os.path.join(STATE_DIR, "archived.jsonl")
-FEATURES = ("gate", "pause", "reap", "archive")
+MEMLOG = os.path.join(STATE_DIR, "memlog.jsonl")
+MEMLOG_PREV = os.path.join(STATE_DIR, "memlog-prev.json")
+CORE_FEATURES = ("gate", "pause", "reap", "archive")   # what `all` means; on unless switched off
+FEATURES = CORE_FEATURES + ("memlog",)                # memlog is opt-in
+MEMLOG_TOP_OTHER = 10
 LOG = os.path.join(HOME, "Library/Logs/server-pressure.log")
 PASEO = shutil.which("paseo") or os.path.join(HOME, ".local/bin/paseo")
 PAGE = 16384
@@ -286,13 +294,13 @@ def switches():
             saved = json.load(f)
     except (OSError, ValueError):
         saved = {}
-    return {f: bool(saved.get(f, True)) for f in FEATURES}
+    return {f: bool(saved.get(f, f in CORE_FEATURES)) for f in FEATURES}
 
 
 def cmd_switch(turn_on, args):
     names = args or ["all"]
     if "all" in names:
-        names = list(FEATURES)
+        names = list(CORE_FEATURES)
     bad = [n for n in names if n not in FEATURES]
     if bad:
         print("unknown feature: %s (choose from all, %s)" % (", ".join(bad), ", ".join(FEATURES)))
@@ -551,6 +559,334 @@ def cmd_watchdog(_args):
         archive_idle_agents()
         st["last_archive"] = time.time()
     save_state(st)
+    if sw["memlog"]:
+        memlog_tick(st)
+    return 0
+
+
+def cpu_seconds(s):
+    """ps TIME ([d-][h:]m:s.cc) -> seconds."""
+    days, _, rest = s.rpartition("-")
+    total = 0.0
+    for part in rest.split(":"):
+        total = total * 60 + float(part)
+    return total + (int(days) * 86400 if days else 0)
+
+
+def usage_processes():
+    """pid -> (ppid, rss MB, CPU seconds, command)."""
+    out = sh("/bin/ps", "-Ao", "pid=,ppid=,rss=,time=,command=")
+    procs = {}
+    for line in out.splitlines():
+        f = line.split(None, 4)
+        if len(f) == 5 and f[2].isdigit():
+            procs[int(f[0])] = (int(f[1]), int(f[2]) / 1024, cpu_seconds(f[3]), f[4])
+    return procs
+
+
+def cpu_ticks():
+    """Whole-machine CPU ticks [user, system, idle, nice] since boot (host_statistics). These include
+    processes that started and exited between samples, which per-process times miss."""
+    lib = ctypes.CDLL("/usr/lib/libSystem.dylib")
+    lib.mach_host_self.restype = ctypes.c_uint
+    buf, count = (ctypes.c_uint * 4)(), ctypes.c_uint(4)
+    if lib.host_statistics(lib.mach_host_self(), 3, buf, ctypes.byref(count)) != 0:   # HOST_CPU_LOAD_INFO
+        return None
+    return list(buf)
+
+
+def gpu_nanoseconds():
+    """pid -> accumulated GPU time (ns) from the GPU driver's per-client counters. No root needed."""
+    out = sh("/usr/sbin/ioreg", "-r", "-c", "AGXDeviceUserClient", "-l")
+    res, acc = {}, 0
+    for line in out.splitlines():
+        if "+-o" in line:
+            acc = 0
+        elif '"AppUsage"' in line:
+            acc = sum(int(x) for x in re.findall(r'"accumulatedGPUTime"=(\d+)', line))
+        else:
+            m = re.search(r'"IOUserClientCreator" = "pid (\d+),', line)
+            if m:
+                res[int(m.group(1))] = res.get(int(m.group(1)), 0) + acc
+                acc = 0
+    return res
+
+
+def gpu_utilization():
+    m = re.search(r'"Device Utilization %"=(\d+)', sh("/usr/sbin/ioreg", "-r", "-d", "1", "-c", "IOAccelerator"))
+    return int(m.group(1)) if m else None
+
+
+def open_files(pids):
+    """pid -> (cwd, set of open paths), from one lsof call."""
+    res = {p: [None, set()] for p in pids}
+    if not pids:
+        return res
+    out = sh("/usr/sbin/lsof", "-n", "-P", "-p", ",".join(map(str, pids)), "-Fpfn", timeout=30)
+    pid, fd = None, None
+    for line in out.splitlines():
+        tag, val = line[:1], line[1:]
+        if tag == "p":
+            pid = int(val)
+        elif tag == "f":
+            fd = val
+        elif tag == "n" and pid in res:
+            if fd == "cwd":
+                res[pid][0] = val
+            else:
+                res[pid][1].add(val)
+    return res
+
+
+CLI_PROVIDER = {"agy": "antigravity"}   # CLI name -> Paseo provider prefix, where they differ
+
+
+def match_agent(cli, cwd, files, agents, records):
+    """Paseo agent for one CLI process: same provider and cwd, then its open session file, then the one running."""
+    provider = CLI_PROVIDER.get(cli, cli)
+    cands = [a for a in agents if os.path.expanduser(a.get("cwd") or "") == cwd
+             and (a.get("provider") or "").split("/")[0] == provider]
+    if len(cands) > 1:
+        for a in cands:
+            if a["id"] not in records:
+                records[a["id"]] = agent_record(a["id"]) or {}
+        by_file = [a for a in cands
+                   if (records[a["id"]].get("persistence") or {}).get("nativeHandle") in files]
+        if len(by_file) == 1:
+            return by_file[0], 1
+        running = [a for a in cands if a.get("status") == "running"]
+        if len(running) == 1:
+            return running[0], len(cands)
+    if len(cands) == 1:
+        return cands[0], 1
+    return None, len(cands)
+
+
+def short_cmd(cmd):
+    return cmd.replace(HOME, "~")[:100]
+
+
+def load_json(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def memlog_tick(st):
+    """Append one sample: memory, CPU and GPU of every Paseo agent's process tree, plus the
+    biggest other trees. CPU and GPU are averages since the previous sample."""
+    now = st["ts"]
+    procs = usage_processes()
+    gpu = gpu_nanoseconds()
+    kids = {}
+    for pid, v in procs.items():
+        kids.setdefault(v[0], []).append(pid)
+
+    def members(pid):
+        out, stack = [], [pid]
+        while stack:
+            p = stack.pop()
+            out.append(p)
+            stack.extend(kids.get(p, []))
+        return out
+
+    daemons = [p for p, v in procs.items() if v[3].startswith("Paseo Daemon")]
+    # `opencode serve` is the daemon's shared opencode server, not one agent.
+    clis = [p for d in daemons for p in kids.get(d, [])
+            if AGENT_CLI.match(procs[p][3]) and " serve" not in procs[p][3]]
+    # Other units: launchd's children, plus non-agent children of the daemon. The daemon and its
+    # ancestors count only themselves, since their trees would double-count every agent.
+    ancestors = set()
+    for d in daemons:
+        p = procs[d][0]
+        while p in procs and p != 1:
+            ancestors.add(p)
+            p = procs[p][0]
+    solo = set(daemons) | ancestors
+    units = [p for p, v in procs.items() if v[0] == 1 and p not in ancestors]
+    units += list(solo) + [p for d in daemons for p in kids.get(d, []) if p not in clis]
+
+    owner = {}   # pid -> unit pid
+    for u in clis + units:
+        for p in ([u] if u in solo else members(u)):
+            owner.setdefault(p, u)
+
+    # Deltas against the previous sample. Per-unit CPU covers processes alive at both samples or
+    # started since; jobs that started and exited in between only show in the whole-machine ticks.
+    ticks = cpu_ticks()
+    prev = load_json(MEMLOG_PREV)
+    elapsed = now - prev.get("ts", 0)
+    have_prev = 0 < elapsed < 300
+    pcpu, pgpu = prev.get("cpu", {}), prev.get("gpu", {})
+    cpu_d, gpu_d = {}, {}
+    if have_prev:
+        for p, v in procs.items():
+            old = pcpu.get(str(p))
+            same = old is not None and old[1] == v[3][:40]
+            d = v[2] - old[0] if same else v[2]
+            cpu_d[owner.get(p)] = cpu_d.get(owner.get(p), 0) + max(d, 0)
+            g_old = pgpu.get(str(p)) if same else None
+            g = gpu.get(p, 0) - (g_old or 0)
+            gpu_d[owner.get(p)] = gpu_d.get(owner.get(p), 0) + max(g, 0)
+    ncpu = st.get("ncpu") or 1
+    sys_cpu = short_cpu = None
+    if have_prev and ticks and prev.get("ticks"):
+        d = [b - a for a, b in zip(prev["ticks"], ticks)]
+        if sum(d) > 0:
+            sys_cpu = round((d[0] + d[1] + d[3]) / sum(d) * ncpu, 2)
+            short_cpu = round(max(sys_cpu - sum(cpu_d.values()) / elapsed, 0), 2)
+
+    def usage(unit):
+        if not have_prev:
+            return None, None
+        cores = min(cpu_d.get(unit, 0) / elapsed, ncpu)
+        return round(cores, 2), round(min(gpu_d.get(unit, 0) / 1e9 / elapsed * 100, 100), 1)
+
+    def rss(unit):
+        ps_ = [unit] if unit in solo else members(unit)
+        return round(sum(procs[p][1] for p in ps_)), len(ps_)
+
+    agents = []
+    if clis:
+        try:
+            agents = json.loads(sh(PASEO, "ls", "-g", "--background", "--json", timeout=30))
+        except ValueError:
+            agents = []
+    files = open_files(clis)
+    records, rows = {}, []
+    for pid in clis:
+        cwd, opened = files[pid]
+        cli = os.path.basename(procs[pid][3].split()[0])
+        agent, cands = match_agent(cli, cwd, opened, agents, records)
+        mb, n = rss(pid)
+        cores, gpct = usage(pid)
+        rows.append({"pid": pid, "cli": cli,
+                     "id": agent["id"] if agent else None, "name": (agent or {}).get("name", "")[:80],
+                     "cwd": (cwd or "").replace(HOME, "~"), "cands": cands, "mb": mb, "procs": n,
+                     "cpu": cores, "gpu": gpct})
+    other = []
+    for pid in units:
+        mb, n = rss(pid)
+        cores, gpct = usage(pid)
+        other.append({"pid": pid, "cmd": short_cmd(procs[pid][3]), "mb": mb, "procs": n, "cpu": cores, "gpu": gpct})
+    # Keep the biggest by memory, CPU and GPU, so a CPU-heavy job with little memory still shows.
+    keep = {}
+    for key in ("mb", "cpu", "gpu"):
+        for u in sorted(other, key=lambda u: -(u[key] or 0))[:MEMLOG_TOP_OTHER]:
+            if u[key]:
+                keep[u["pid"]] = u
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(MEMLOG, "a") as f:
+        f.write(json.dumps({"ts": int(now), "level": st["level"], "avail": st["mem_available_pct"],
+                            "ncpu": ncpu, "cpu": sys_cpu, "short_cpu": short_cpu, "gpu_util": gpu_utilization(),
+                            "agents": rows, "other": sorted(keep.values(), key=lambda u: -u["mb"])}) + "\n")
+    tmp = MEMLOG_PREV + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump({"ts": now, "ticks": ticks,
+                   "cpu": {str(p): [v[2], v[3][:40]] for p, v in procs.items()},
+                   "gpu": {str(p): ns for p, ns in gpu.items()}}, f)
+    os.replace(tmp, MEMLOG_PREV)
+
+
+def pct(values, q):
+    values = sorted(values)
+    return values[min(len(values) - 1, int(q * len(values)))] if values else None
+
+
+def cmd_memlog(args):
+    try:
+        lines = [json.loads(l) for l in open(MEMLOG)]
+    except FileNotFoundError:
+        print("no memlog yet: turn it on with `server-pressure on memlog`")
+        return 1
+    if not lines:
+        print("memlog is empty")
+        return 1
+    per, other = {}, {}
+    peak_total, peak_count, min_avail = (0, 0), 0, 100
+    sys_cpu, gpu_util, short_cpu = [], [], []
+    for s in lines:
+        total = sum(a["mb"] for a in s["agents"])
+        if total > peak_total[0]:
+            peak_total = (total, s["ts"])
+        peak_count = max(peak_count, len(s["agents"]))
+        if s.get("avail") is not None:
+            min_avail = min(min_avail, s["avail"])
+        if s.get("cpu") is not None:
+            sys_cpu.append(s["cpu"])
+            short_cpu.append(s.get("short_cpu") or 0)
+        if s.get("gpu_util") is not None:
+            gpu_util.append(s["gpu_util"])
+        for a in s["agents"]:
+            key = a["id"] or "pid %d %s in %s" % (a["pid"], a["cli"], a["cwd"])
+            r = per.setdefault(key, {"name": a["name"] or "(unmatched %s, %d candidates)" % (a["cli"], a["cands"]),
+                                     "cli": a["cli"], "peak_mb": 0, "minutes": 0, "peak_cores": 0,
+                                     "cpu_minutes": 0.0, "gpu_minutes": 0.0})
+            r["peak_mb"] = max(r["peak_mb"], a["mb"])
+            r["minutes"] += 1
+            r["peak_cores"] = max(r["peak_cores"], a.get("cpu") or 0)
+            r["cpu_minutes"] += a.get("cpu") or 0
+            r["gpu_minutes"] += (a.get("gpu") or 0) / 100
+        for u in s["other"]:
+            o = other.setdefault(u["cmd"][:60], {"peak_mb": 0, "peak_cores": 0, "cpu_minutes": 0.0, "gpu_minutes": 0.0})
+            o["peak_mb"] = max(o["peak_mb"], u["mb"])
+            o["peak_cores"] = max(o["peak_cores"], u.get("cpu") or 0)
+            o["cpu_minutes"] += u.get("cpu") or 0
+            o["gpu_minutes"] += (u.get("gpu") or 0) / 100
+    peaks = sorted((r["peak_mb"] for r in per.values()), reverse=True)
+    ncpu = lines[-1].get("ncpu") or 1
+    fmt = lambda ts: time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
+    rnd = lambda d: {k: round(v, 2) if isinstance(v, float) else v for k, v in d.items()}
+    summary = {
+        "from": fmt(lines[0]["ts"]), "to": fmt(lines[-1]["ts"]),
+        "samples": len(lines), "agents_seen": len(per),
+        "agents_over_mb": {str(t): sum(1 for p in peaks if p > t) for t in (1024, 2048, 4096)},
+        "agents_over_cores": {str(t): sum(1 for r in per.values() if r["peak_cores"] > t) for t in (1, 2, 4)},
+        "peak_all_agents_mb": peak_total[0],
+        "peak_all_agents_at": fmt(peak_total[1]) if peak_total[1] else None,
+        "peak_concurrent_agents": peak_count, "min_mem_available_pct": min_avail,
+        "cpu_cores": {"of": ncpu, "median": pct(sys_cpu, 0.5), "p95": pct(sys_cpu, 0.95), "max": max(sys_cpu, default=None),
+                      "minutes_over_half": sum(1 for c in sys_cpu if c > ncpu / 2),
+                      "core_minutes": round(sum(sys_cpu), 1),
+                      "short_lived_core_minutes": round(sum(short_cpu), 1)},
+        "gpu_util_pct": {"median": pct(gpu_util, 0.5), "p95": pct(gpu_util, 0.95), "max": max(gpu_util, default=None),
+                         "minutes_over_50": sum(1 for g in gpu_util if g > 50)},
+        "top_agents_by_memory": [rnd({"id": k, **v}) for k, v in sorted(per.items(), key=lambda kv: -kv[1]["peak_mb"])[:15]],
+        "top_agents_by_cpu": [rnd({"id": k, **v}) for k, v in sorted(per.items(), key=lambda kv: -kv[1]["cpu_minutes"])[:10]],
+        "top_other_by_memory": [rnd({"cmd": k, **v}) for k, v in sorted(other.items(), key=lambda kv: -kv[1]["peak_mb"])[:10]],
+        "top_other_by_cpu": [rnd({"cmd": k, **v}) for k, v in sorted(other.items(), key=lambda kv: -kv[1]["cpu_minutes"])[:10]],
+        "top_gpu": [rnd({"cmd": k, **v}) for k, v in sorted(list(other.items()) + [(r["name"], r) for r in per.values()],
+                                                            key=lambda kv: -kv[1]["gpu_minutes"])[:8] if v["gpu_minutes"] > 0],
+    }
+    if "--json" in args:
+        print(json.dumps(summary, indent=1))
+        return 0
+    c, g = summary["cpu_cores"], summary["gpu_util_pct"]
+    print("memlog %s to %s, %d samples, %d agents seen" % (summary["from"], summary["to"], len(lines), len(per)))
+    print("agents peaking over 1 / 2 / 4 GB: %s / %s / %s" % tuple(summary["agents_over_mb"][k] for k in ("1024", "2048", "4096")))
+    print("agents peaking over 1 / 2 / 4 cores: %s / %s / %s" % tuple(summary["agents_over_cores"][k] for k in ("1", "2", "4")))
+    print("all agents together peaked at %d MB (%s), most at once: %d, lowest memory available: %s%%" % (
+        peak_total[0], summary["peak_all_agents_at"], peak_count, min_avail))
+    print("whole machine CPU, cores busy of %s: median %s, p95 %s, max %s, minutes over half: %s" % (
+        c["of"], c["median"], c["p95"], c["max"], c["minutes_over_half"]))
+    print("CPU core-minutes: %s total, %s from short jobs that began and ended between samples (not in the tables)" % (
+        c["core_minutes"], c["short_lived_core_minutes"]))
+    print("GPU busy %%: median %s, p95 %s, max %s, minutes over 50%%: %s" % (g["median"], g["p95"], g["max"], g["minutes_over_50"]))
+
+    def table(title, rows, label):
+        print("\n%s:" % title)
+        print("  %7s %7s %8s %8s  %s" % ("peak MB", "peak cr", "CPU min", "GPU min", label))
+        for r in rows:
+            print("  %7d %7.2f %8.1f %8.1f  %s" % (r["peak_mb"], r["peak_cores"], r["cpu_minutes"], r["gpu_minutes"],
+                                                 r.get("name") or r.get("cmd")))
+    table("biggest agents by memory", summary["top_agents_by_memory"], "agent")
+    table("busiest agents by CPU", summary["top_agents_by_cpu"], "agent")
+    table("biggest other processes by memory", summary["top_other_by_memory"], "process")
+    table("busiest other processes by CPU", summary["top_other_by_cpu"], "process")
+    if summary["top_gpu"]:
+        table("GPU users", summary["top_gpu"], "process or agent")
     return 0
 
 
@@ -559,7 +895,7 @@ def main():
     args = sys.argv[1:]
     cmd = args[0] if args else "status"
     fn = {"status": cmd_status, "gate": cmd_gate, "watchdog": cmd_watchdog,
-          "archived": cmd_archived, "restore": cmd_restore, "config": cmd_config,
+          "archived": cmd_archived, "restore": cmd_restore, "config": cmd_config, "memlog": cmd_memlog,
           "on": lambda a: cmd_switch(True, a), "off": lambda a: cmd_switch(False, a)}.get(cmd)
     if not fn:
         print(__doc__)
