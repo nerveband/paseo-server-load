@@ -17,6 +17,10 @@
                                              tick (off by default and not part of `all`).
                                              Sampling and `status` keep working while off.
   server-pressure memlog [--json]            per-agent memory, CPU and GPU summary from the memlog
+  server-pressure disklog [--json]           disk use per project, worktree, private folder, agent data
+                                             and cache, with thread counts and growth; while memlog is
+                                             on, the watchdog takes one snapshot a day
+                                             (`disklog --snapshot` takes one now)
   server-pressure archived [--json] [--limit N]   agents the watchdog archived, newest first
   server-pressure restore <agent-id>         unarchive and reload one (no prompt is sent)
   server-pressure config                     effective settings and where they came from
@@ -49,6 +53,19 @@ SWITCHES = os.path.join(STATE_DIR, "switches.json")
 LEDGER = os.path.join(STATE_DIR, "archived.jsonl")
 MEMLOG = os.path.join(STATE_DIR, "memlog.jsonl")
 MEMLOG_PREV = os.path.join(STATE_DIR, "memlog-prev.json")
+DISKLOG = os.path.join(STATE_DIR, "disklog.jsonl")
+DISKLOG_LOCK = os.path.join(STATE_DIR, "disklog.lock")
+DISK_EVERY_S = 24 * 3600
+# Folders the disk snapshot sizes, by group. Each glob match is one row; a match that contains
+# another match of the same group is dropped, so ~/src/client is replaced by its projects.
+DISK_GROUPS = {
+    "projects": ["~/src/*", "~/src/client/*", "~/src/internal/*", "~/src/tools/*", "~/src/oss/*", "~/src/personal/*"],
+    "worktrees": ["~/worktrees/*"],
+    "private": ["~/.local/share/*-private/*", "/Volumes/*/wavedepth-private/*"],
+    "agent data": ["~/.paseo", "~/.omp", "~/.codex", "~/.gemini", "~/.claude", "~/.pi", "~/.aside"],
+    "caches": ["~/Library/Caches", "~/.cache", "~/.npm", "~/.bun", "~/.pyenv", "~/.colima"],
+    "other": ["~/state", "~/tmp", "~/wavedepth Dropbox", "~/Downloads", "~/Movies"],
+}
 CORE_FEATURES = ("gate", "pause", "reap", "archive")   # what `all` means; on unless switched off
 FEATURES = CORE_FEATURES + ("memlog",)                # memlog is opt-in
 MEMLOG_TOP_OTHER = 10
@@ -111,6 +128,9 @@ def apply_config():
     for key, value in user.items():
         if key == "paseo" and isinstance(value, str):
             globals()["PASEO"] = os.path.expanduser(value)
+        elif key == "disk_groups" and isinstance(value, dict) and all(
+                isinstance(v, list) and all(isinstance(g, str) for g in v) for v in value.values()):
+            globals()["DISK_GROUPS"] = value
         elif key in CONFIG_KEYS and isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
             name, scale = CONFIG_KEYS[key]
             globals()[name] = value * scale
@@ -123,6 +143,7 @@ def cmd_config(_args):
     for key, (name, scale) in CONFIG_KEYS.items():
         print("  %s = %g" % (key, globals()[name] / scale))
     print("  paseo = %s" % PASEO)
+    print("  disk_groups = %s" % json.dumps(DISK_GROUPS))
     for err in CONFIG_ERRORS:
         print("warning: " + err)
     return 0
@@ -558,6 +579,13 @@ def cmd_watchdog(_args):
     if sw["archive"] and time.time() - st["last_archive"] >= ARCHIVE_EVERY_S:
         archive_idle_agents()
         st["last_archive"] = time.time()
+    st["last_disk"] = prev.get("last_disk", 0)
+    if sw["memlog"] and time.time() - st["last_disk"] >= DISK_EVERY_S:
+        # du over every project takes minutes, so it runs detached at low priority.
+        subprocess.Popen(["/usr/bin/nice", "-n", "19", sys.executable, os.path.abspath(__file__), "disklog", "--snapshot"],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+        st["last_disk"] = time.time()
     save_state(st)
     if sw["memlog"]:
         memlog_tick(st)
@@ -890,12 +918,138 @@ def cmd_memlog(args):
     return 0
 
 
+def disk_paths():
+    """(group, path) for every existing glob match, without same-group ancestors of other matches."""
+    out = []
+    for group, globs in DISK_GROUPS.items():
+        found = sorted({os.path.realpath(p) for g in globs for p in glob.glob(os.path.expanduser(g))
+                        if os.path.isdir(p) and not os.path.islink(p)})
+        out += [(group, p) for p in found if not any(q.startswith(p + "/") for q in found)]
+    return out
+
+
+def thread_counts(paths):
+    """path -> (all Paseo threads whose folder is inside it, those created in the last 30 days)."""
+    try:
+        agents = json.loads(sh(PASEO, "ls", "-g", "-a", "--background", "--json", timeout=60))
+    except ValueError:
+        agents = []
+    cutoff = time.time() - 30 * 86400
+    counts = {p: [0, 0] for p in paths}
+    for a in agents:
+        # Threads moved over from the Linux DevBox keep their /home/<user> folders.
+        cwd = os.path.realpath(re.sub(r"^/home/[^/]+(?=/|$)", HOME, os.path.expanduser(a.get("cwd") or "")))
+        best = max((p for p in paths if cwd == p or cwd.startswith(p + "/")), key=len, default=None)
+        if best:
+            counts[best][0] += 1
+            created = a.get("createdAt") or ""
+            try:
+                recent = calendar.timegm(time.strptime(created[:19], "%Y-%m-%dT%H:%M:%S")) >= cutoff
+            except ValueError:
+                recent = False
+            counts[best][1] += recent
+    return counts
+
+
+def disk_snapshot():
+    import fcntl
+    os.makedirs(STATE_DIR, exist_ok=True)
+    lock = open(DISKLOG_LOCK, "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return 0   # a snapshot is already running
+    start = time.time()
+    pairs = disk_paths()
+    sizes, unreadable = {}, []
+    if pairs:
+        try:
+            r = subprocess.run(["/usr/bin/du", "-sk", "-x", *[p for _, p in pairs]],
+                               capture_output=True, text=True, timeout=3600)
+            out, err = r.stdout, r.stderr
+        except subprocess.TimeoutExpired:
+            out, err = "", ""
+        for line in out.splitlines():
+            kb, _, path = line.partition("\t")
+            if kb.isdigit():
+                sizes[path] = int(kb)
+        # A folder du could not open at all (often macOS privacy rules for launchd jobs on external
+        # disks) is listed, not silently dropped. Errors deeper inside a folder still leave its total.
+        unreadable = [p.replace(HOME, "~") for _, p in pairs if p not in sizes]
+        if unreadable and err:
+            log("disklog: could not size %s: %s" % (", ".join(unreadable), err.strip().splitlines()[-1][:200]))
+    threads = thread_counts([p for _, p in pairs])
+    gb = lambda n: round(n / 1e9, 2)
+    volumes = []
+    for mount in ["/"] + sorted(glob.glob("/Volumes/*")):
+        if mount != "/" and (not os.path.ismount(mount) or os.path.realpath(mount) == "/" or "Recovery" in mount):
+            continue
+        try:
+            u = shutil.disk_usage(mount)
+        except OSError:
+            continue
+        volumes.append({"mount": mount, "size_gb": gb(u.total), "used_gb": gb(u.used), "free_gb": gb(u.free)})
+    rows = [{"group": g, "path": p.replace(HOME, "~"), "gb": round(sizes[p] * 1024 / 1e9, 2),
+             "threads": threads[p][0], "threads_30d": threads[p][1]} for g, p in pairs if p in sizes]
+    with open(DISKLOG, "a") as f:
+        f.write(json.dumps({"ts": int(start), "seconds": round(time.time() - start),
+                            "volumes": volumes, "rows": rows, "unreadable": unreadable}) + "\n")
+    return 0
+
+
+def cmd_disklog(args):
+    if "--snapshot" in args:
+        return disk_snapshot()
+    try:
+        snaps = [json.loads(l) for l in open(DISKLOG)]
+    except FileNotFoundError:
+        snaps = []
+    if not snaps:
+        print("no disk snapshot yet: run `server-pressure disklog --snapshot` (takes a few minutes)")
+        return 1
+    first, last = snaps[0], snaps[-1]
+    fmt = lambda ts: time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
+    before = {r["path"]: r["gb"] for r in first["rows"]}
+    groups = {}
+    for r in last["rows"]:
+        groups[r["group"]] = round(groups.get(r["group"], 0) + r["gb"], 2)
+    growth = sorted(({"path": r["path"], "group": r["group"], "gb": r["gb"],
+                      "grew_gb": round(r["gb"] - before.get(r["path"], 0), 2)} for r in last["rows"]),
+                    key=lambda r: -r["grew_gb"])
+    summary = {"from": fmt(first["ts"]), "to": fmt(last["ts"]), "snapshots": len(snaps),
+               "volumes": last["volumes"], "groups_gb": groups,
+               "largest": sorted(last["rows"], key=lambda r: -r["gb"])[:25],
+               "grew_most": [g for g in growth if g["grew_gb"] > 0][:10]}
+    if "--json" in args:
+        print(json.dumps(summary, indent=1))
+        return 0
+    print("disklog %s to %s, %d snapshots (latest took %ss)" % (summary["from"], summary["to"], len(snaps), last["seconds"]))
+    print("\nvolumes:")
+    for v in last["volumes"]:
+        print("  %-28s %8.0f GB used of %8.0f, %7.0f GB free" % (v["mount"], v["used_gb"], v["size_gb"], v["free_gb"]))
+    print("\nby group (GB): " + ", ".join("%s %.1f" % kv for kv in sorted(groups.items(), key=lambda kv: -kv[1])))
+    print("\nlargest folders:")
+    print("  %8s %8s %8s %10s  %s" % ("GB", "threads", "last 30d", "GB/thread", "folder"))
+    for r in summary["largest"]:
+        per = "%.2f" % (r["gb"] / r["threads"]) if r["threads"] else "-"
+        print("  %8.1f %8d %8d %10s  %s (%s)" % (r["gb"], r["threads"], r["threads_30d"], per, r["path"], r["group"]))
+    if last.get("unreadable"):
+        print("\ncould not size (check the log; launchd jobs may need Full Disk Access for external disks): "
+              + ", ".join(last["unreadable"]))
+    if summary["grew_most"]:
+        print("\ngrew most since the first snapshot:")
+        for g in summary["grew_most"]:
+            print("  %+8.2f GB  now %7.1f  %s" % (g["grew_gb"], g["gb"], g["path"]))
+    return 0
+
+
 def main():
     apply_config()
     args = sys.argv[1:]
     cmd = args[0] if args else "status"
     fn = {"status": cmd_status, "gate": cmd_gate, "watchdog": cmd_watchdog,
           "archived": cmd_archived, "restore": cmd_restore, "config": cmd_config, "memlog": cmd_memlog,
+          "disklog": cmd_disklog,
           "on": lambda a: cmd_switch(True, a), "off": lambda a: cmd_switch(False, a)}.get(cmd)
     if not fn:
         print(__doc__)

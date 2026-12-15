@@ -90,6 +90,7 @@ server-pressure gate [--kind spawn|heavy] [--max-wait SEC] [--json]   exit 0 = g
 server-pressure off [all|gate|pause|reap|archive|memlog ...]
 server-pressure on  [all|gate|pause|reap|archive|memlog ...]
 server-pressure memlog [--json]
+server-pressure disklog [--json] [--snapshot]
 server-pressure archived [--json] [--limit N]
 server-pressure restore <agent-id>
 server-pressure config
@@ -126,11 +127,14 @@ Every setting is optional. Unknown settings or bad values are skipped, and the p
   "archive_subagent_idle_hours": 6,
   "orphan_min_age_hours": 2,
   "devserver_min_age_hours": 48,
-  "paseo": "~/.local/bin/paseo"
+  "paseo": "~/.local/bin/paseo",
+  "disk_groups": {"projects": ["~/src/client/*"], "agent data": ["~/.paseo", "~/.omp"]}
 }
 ```
 
 `spawn_cap_*` counts agent programs (omp, claude, codex, pi, opencode, antigravity) that the Paseo daemon started.
+
+`disk_groups` replaces the folders the disk snapshot sizes: group name → list of globs, one row per match. A match that contains another match in the same group is dropped, so `~/src/*` plus `~/src/client/*` lists each client project once instead of `~/src/client` as a whole. The default covers projects under `~/src`, `~/worktrees`, private folders (`~/.local/share/*-private/*` and `/Volumes/*/wavedepth-private/*`), agent data (Paseo, omp, Codex, Gemini, Claude, pi, Aside), caches, and `~/state`, `~/tmp`, Dropbox, Downloads, and Movies.
 
 ## What each switch does
 
@@ -138,7 +142,7 @@ Every setting is optional. Unknown settings or bad values are skipped, and the p
 - **pause**: pauses (`SIGSTOP`) and later resumes (`SIGCONT`) ffmpeg, rembg, whisper, demucs, and hyperframes or remotion renders. The oldest one keeps running. Paused jobs resume one per minute once the level drops, and always after `max_pause_minutes`. Turning pause off resumes everything at once. A paused job can still hit its own timeout.
 - **reap**: stops (`SIGTERM`) leftover processes that launchd adopted but doesn't manage, if they match a Go test script, a Playwright or Oh My Pi test browser, or (after `devserver_min_age_hours`) an `astro`, `vite`, `next`, `nuxt`, `remix`, or `wrangler` dev server.
 - **archive**: archives Paseo subagents (agents with a parent-agent label) when both the subagent and its parent have been idle for `archive_subagent_idle_hours`. It never archives an agent you started. Each archive is logged to `~/.local/state/server-pressure/archived.jsonl`. `restore`, or the plugin's **Restore** button, runs `paseo agent reload`, which brings the agent back with its history and sends no prompt.
-- **memlog**: off by default and not included in `all`. While on, every watchdog tick appends one line to `~/.local/state/server-pressure/memlog.jsonl` for each Paseo agent's process tree (matched to its thread by provider and working folder, then open session file, then running status): resident memory, CPU cores used since the last tick, and share of GPU time. It also records the biggest other process trees by memory, CPU, and GPU, the whole machine's busy cores, and the GPU's utilization. `server-pressure memlog` summarizes it: each agent's peak memory and cores, CPU and GPU minutes, how many agents passed 1, 2, and 4 GB or 1, 2, and 4 cores, and whole-machine CPU and GPU percentiles. Memory is RSS, so shared libraries count once per process. Per-agent CPU counts processes alive at a sample; jobs that start and finish between samples only show in the whole-machine CPU (from the kernel's CPU ticks), which the summary reports as short-job core-minutes. GPU time per process comes from the GPU driver's per-client counters (`ioreg`), so no root is needed. GPU utilization is a point sample each minute.
+- **memlog**: off by default and not included in `all`. While on, every watchdog tick appends one line to `~/.local/state/server-pressure/memlog.jsonl` for each Paseo agent's process tree (matched to its thread by provider and working folder, then open session file, then running status): resident memory, CPU cores used since the last tick, and share of GPU time. It also records the biggest other process trees by memory, CPU, and GPU, the whole machine's busy cores, and the GPU's utilization. `server-pressure memlog` summarizes it: each agent's peak memory and cores, CPU and GPU minutes, how many agents passed 1, 2, and 4 GB or 1, 2, and 4 cores, and whole-machine CPU and GPU percentiles. Memory is RSS, so shared libraries count once per process. Per-agent CPU counts processes alive at a sample; jobs that start and finish between samples only show in the whole-machine CPU (from the kernel's CPU ticks), which the summary reports as short-job core-minutes. GPU time per process comes from the GPU driver's per-client counters (`ioreg`), so no root is needed. GPU utilization is a point sample each minute. Once a day while memlog is on, the watchdog also starts a low-priority disk snapshot (`du` over the `disk_groups` folders, a few minutes) that appends to `~/.local/state/server-pressure/disklog.jsonl`: size of each folder, how many Paseo threads ran in it (all time and the last 30 days), and free space on every mounted volume. `server-pressure disklog` shows the latest sizes, GB per thread, and which folders grew most since the first snapshot; `disklog --snapshot` takes one now.
 
 Every action is logged to `~/Library/Logs/server-pressure.log`.
 
