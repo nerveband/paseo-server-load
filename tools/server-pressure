@@ -7,12 +7,13 @@
                                              exit 0 = go, 75 = still blocked after max-wait
   server-pressure watchdog                   one launchd tick: sample, pause/resume heavy
                                              jobs, reap known orphans, archive idle agents
-  server-pressure off [all|gate|pause|reap|archive|memlog ...]
-  server-pressure on  [all|gate|pause|reap|archive|memlog ...]
+  server-pressure off [all|gate|pause|reap|archive|checks|memlog ...]
+  server-pressure on  [all|gate|pause|reap|archive|checks|memlog ...]
                                              switch features off or back on (default: all).
                                              gate = omp/agent waiting, pause = SIGSTOP heavy jobs,
                                              reap = kill leftover test browsers and dev servers,
                                              archive = auto-archive idle Paseo subagents,
+                                             checks = health checks and tool-speed probe,
                                              memlog = log each agent's memory, CPU and GPU every
                                              tick (off by default and not part of `all`).
                                              Sampling and `status` keep working while off.
@@ -29,7 +30,8 @@
                                              answering and VM clock jumps, stuck secret-gate clients
   server-pressure report [--days N] [--json] what pressure cost over the last N days (default 7);
                                              the watchdog logs and notifies this once a week
-  server-pressure slow [<agent-id> ...]      put Paseo threads in the slow lane (macOS background
+  server-pressure slow [--json] [<agent-id> ...]
+                                             put Paseo threads in the slow lane (macOS background
                                              priority for the agent and every child, reapplied each
                                              tick); with no ids, list the slow lane
   server-pressure fast <agent-id> ...        take threads out of the slow lane, now
@@ -43,8 +45,10 @@ spawn = new agents or subagents; heavy = renders, ML, builds, test suites.
   green  → spawn waits above SPAWN_CAP_GREEN
 """
 import calendar
+import concurrent.futures
 import ctypes
 import datetime
+import fcntl
 import glob
 import json
 import os
@@ -55,6 +59,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 HOME = os.path.expanduser("~")
@@ -80,6 +85,7 @@ DISK_GROUPS = {
 }
 CHECKS = os.path.join(STATE_DIR, "checks.jsonl")
 SLOWLANE = os.path.join(STATE_DIR, "slowlane.json")
+WATCHDOG_LOCK = os.path.join(STATE_DIR, "watchdog.lock")
 REPORT_EVERY_S = 7 * 24 * 3600
 CORE_FEATURES = ("gate", "pause", "reap", "archive", "checks")   # what `all` means; on unless switched off
 FEATURES = CORE_FEATURES + ("memlog",)                # memlog is opt-in
@@ -140,6 +146,12 @@ CONFIG_KEYS = {
     "probe_red_x": ("PROBE_RED_X", 1),
 }
 STRING_KEYS = {"secret_gate_health_url": "SECRET_GATE_HEALTH", "docker_context": "DOCKER_CONTEXT", "docker": "DOCKER"}
+MIN_CONFIG_VALUES = {
+    "probe_yellow_x": (1.0, False),       # strictly > 1 (1.0 would always fire)
+    "probe_red_x": (1.0, False),          # strictly > 1
+    "vm_clock_jump_seconds": (0.0, False),
+    "stuck_client_seconds": (0.0, False),
+}
 CONFIG_ERRORS = []
 
 
@@ -153,6 +165,9 @@ def apply_config():
     except (OSError, ValueError) as e:
         CONFIG_ERRORS.append("%s: %s" % (CONFIG, e))
         return
+    if not isinstance(user, dict):
+        CONFIG_ERRORS.append("%s: expected a JSON object" % CONFIG)
+        return
     for key, value in user.items():
         if key == "paseo" and isinstance(value, str):
             globals()["PASEO"] = os.path.expanduser(value)
@@ -162,10 +177,17 @@ def apply_config():
                 isinstance(v, list) and all(isinstance(g, str) for g in v) for v in value.values()):
             globals()["DISK_GROUPS"] = value
         elif key in CONFIG_KEYS and isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
+            lo, inclusive = MIN_CONFIG_VALUES.get(key, (0.0, True))
+            if (value < lo) if inclusive else (value <= lo):
+                CONFIG_ERRORS.append("ignored %s=%r (must be %s %g)" % (key, value, ">=" if inclusive else ">", lo))
+                continue
             name, scale = CONFIG_KEYS[key]
             globals()[name] = value * scale
         else:
             CONFIG_ERRORS.append("ignored %s=%r" % (key, value))
+    if PROBE_YELLOW_X > PROBE_RED_X:
+        CONFIG_ERRORS.append("probe_yellow_x (%g) > probe_red_x (%g); raising probe_red_x to match" % (PROBE_YELLOW_X, PROBE_RED_X))
+        globals()["PROBE_RED_X"] = PROBE_YELLOW_X
 
 
 def cmd_config(_args):
@@ -212,19 +234,11 @@ def swapins():
 
 
 def load_state():
-    try:
-        with open(STATE) as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return {}
+    return load_json(STATE)
 
 
 def save_state(st):
-    os.makedirs(STATE_DIR, exist_ok=True)
-    tmp = STATE + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(st, f, indent=1)
-    os.replace(tmp, STATE)
+    save_json(STATE, st)
 
 
 def etime_s(s):
@@ -279,7 +293,7 @@ def classify(avail, plevel, swapin_mbs, load1, ncpu):
     return ("yellow", yellow) if yellow else ("green", [])
 
 
-def sample(prev=None, live_window=1.0):
+def sample(prev=None, live_window=1.0, procs=None):
     """Measure now. Swap-in rate comes from the previous sample, else a short live window."""
     now = time.time()
     s1 = swapins()
@@ -295,7 +309,7 @@ def sample(prev=None, live_window=1.0):
     avail = sysctl("kern.memorystatus_level")
     plevel = sysctl("kern.memorystatus_vm_pressure_level")
     level, reasons = classify(avail, plevel, rate, load1, ncpu)
-    procs = processes()
+    procs = processes() if procs is None else procs
     return {"ts": now, "level": level, "raw_level": level, "reasons": reasons,
             "mem_available_pct": avail, "kernel_pressure": plevel, "swapin_mbs": round(rate, 1),
             "swapins": s1, "load1": round(load1, 1), "ncpu": ncpu,
@@ -327,6 +341,8 @@ def cmd_status(args):
     st.setdefault("paused", load_state().get("paused", []))
     st["switches"] = switches()
     st["config_errors"] = CONFIG_ERRORS
+    slow_rows = slow_lane_rows()
+    st["slow_lane"] = slow_rows
     if "--json" in args:
         print(json.dumps(st))
         return 0
@@ -337,22 +353,26 @@ def cmd_status(args):
         print("paused jobs: " + ", ".join(str(p["pid"]) for p in st["paused"]))
     if st.get("checks"):
         print("checks: " + checks_line(st["checks"]))
-    slow = load_json(SLOWLANE)
-    if slow:
-        print("slow lane: %d thread(s) (server-pressure slow)" % len(slow))
-    off = [f for f, on in switches().items() if not on]
+    if slow_rows:
+        print("slow lane: %d thread(s) (server-pressure slow)" % len(slow_rows))
+    off = [f for f, on in st["switches"].items() if not on]
     if off:
         print("switched off: " + ", ".join(off))
     return 0
 
 
 def switches():
-    try:
-        with open(SWITCHES) as f:
-            saved = json.load(f)
-    except (OSError, ValueError):
-        saved = {}
+    saved = load_json(SWITCHES)
     return {f: bool(saved.get(f, f in CORE_FEATURES)) for f in FEATURES}
+
+
+def opt_val(args, flag, default=None):
+    if flag not in args:
+        return default, None
+    idx = args.index(flag)
+    if idx + 1 >= len(args):
+        return None, "missing value for %s" % flag
+    return args[idx + 1], None
 
 
 def cmd_switch(turn_on, args):
@@ -366,9 +386,7 @@ def cmd_switch(turn_on, args):
     sw = switches()
     for n in names:
         sw[n] = turn_on
-    os.makedirs(STATE_DIR, exist_ok=True)
-    with open(SWITCHES, "w") as f:
-        json.dump(sw, f)
+    save_json(SWITCHES, sw)
     log("switch %s: %s" % ("on" if turn_on else "off", ", ".join(names)))
     if not sw["pause"]:
         st = load_state()
@@ -384,12 +402,21 @@ def cmd_switch(turn_on, args):
 
 
 def cmd_gate(args):
-    kind = "spawn"
-    max_wait = 600
-    if "--kind" in args:
-        kind = args[args.index("--kind") + 1]
-    if "--max-wait" in args:
-        max_wait = int(args[args.index("--max-wait") + 1])
+    kind, err = opt_val(args, "--kind", "spawn")
+    if err or kind not in ("spawn", "heavy"):
+        print(err or "unknown --kind %r (choose spawn or heavy)" % kind)
+        return 2
+    raw_wait, err = opt_val(args, "--max-wait", "600")
+    if err:
+        print(err)
+        return 2
+    try:
+        max_wait = int(raw_wait)
+        if max_wait < 0:
+            raise ValueError
+    except ValueError:
+        print("invalid --max-wait %r (expected non-negative integer seconds)" % raw_wait)
+        return 2
     start = time.time()
     if not switches()["gate"]:
         if "--json" in args:
@@ -492,9 +519,15 @@ def iso_age_h(iso):
 
 
 def agent_record(agent_id):
-    files = glob.glob(os.path.join(HOME, ".paseo/agents/*/%s.json" % agent_id))
+    if not agent_id or "/" in agent_id or ".." in agent_id:
+        return None
+    files = glob.glob(os.path.join(HOME, ".paseo/agents/*/%s.json" % glob.escape(agent_id)))
+    if not files:
+        return None
     try:
-        return json.load(open(files[0])) if files else None
+        with open(files[0]) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
     except (OSError, ValueError):
         return None
 
@@ -563,7 +596,17 @@ def ledger_entries(limit):
 
 
 def cmd_archived(args):
-    limit = int(args[args.index("--limit") + 1]) if "--limit" in args else 50
+    raw_limit, err = opt_val(args, "--limit", "50")
+    if err:
+        print(err)
+        return 2
+    try:
+        limit = int(raw_limit)
+        if limit < 1:
+            raise ValueError
+    except ValueError:
+        print("invalid --limit %r (expected positive integer)" % raw_limit)
+        return 2
     rows = ledger_entries(limit)
     if "--json" in args:
         print(json.dumps(rows))
@@ -586,20 +629,47 @@ def cmd_restore(args):
 
 
 def notify(text):
-    sh("/usr/bin/osascript", "-e", 'display notification "%s" with title "server-pressure"' % text.replace('"', "'"))
+    sh("/usr/bin/osascript",
+       "-e", "on run argv",
+       "-e", 'display notification (item 1 of argv) with title "server-pressure"',
+       "-e", "end run",
+       "--", str(text))
 
 
 def cmd_watchdog(_args):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    lock = open(WATCHDOG_LOCK, "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        lock.close()
+        return 0   # another watchdog tick is still running
+    try:
+        return _watchdog_tick()
+    finally:
+        lock.close()
+
+
+def _watchdog_tick():
     prev = load_state()
-    st = sample(prev)
+    procs = processes()
+    st = sample(prev, procs=procs)
     sw = switches()
+    prev_ts = prev.get("ts") if isinstance(prev.get("ts"), (int, float)) else 0
+    dt = st["ts"] - prev_ts
+    recent = 0 < dt < 300
     if sw["checks"]:
-        chk = run_checks(prev, processes())
+        allow_drift = st["raw_level"] == "green" and st["load1"] < st["ncpu"]
+        chk = run_checks(prev, procs, allow_drift=allow_drift, dt=dt if recent else 60.0, recent=recent)
         st["checks"] = chk
         st["probe_best"] = chk.pop("_best")
-        st["probe_hist"] = (prev.get("probe_hist") or [])[-(PROBE_SUSTAIN - 1):] + [chk.get("slow_x")]
+        prev_hist = prev.get("probe_hist") if recent and isinstance(prev.get("probe_hist"), list) else []
+        st["probe_hist"] = prev_hist[-(PROBE_SUSTAIN - 1):] + [chk.get("slow_x")]
         probe_level(st)
         log_check_changes(prev.get("checks") or {}, chk)
+    elif isinstance(prev.get("probe_best"), dict):
+        # Keep the learned baseline when checks are briefly switched off.
+        st["probe_best"] = prev["probe_best"]
     # Hysteresis: stay red until EXIT_RED_SAMPLES consecutive non-red samples.
     calm = prev.get("calm_samples", 0) + 1 if st["raw_level"] != "red" else 0
     if prev.get("level") == "red" and st["raw_level"] != "red" and calm < EXIT_RED_SAMPLES:
@@ -610,7 +680,9 @@ def cmd_watchdog(_args):
         log("level %s -> %s: %s" % (prev.get("level", "?"), st["level"], "; ".join(st["reasons"]) or "normal"))
         if st["level"] == "red":
             notify("Memory pressure RED: new agents and heavy jobs are waiting")
-    procs = processes()
+    # Refresh process list if checks took noticeable time (e.g., hanging service).
+    if time.time() - st["ts"] > 1.0:
+        procs = processes()
     if sw["pause"]:
         pause_resume(st, prev, procs)
     else:
@@ -620,10 +692,13 @@ def cmd_watchdog(_args):
     if sw["reap"]:
         reap_orphans(procs)
     st["last_archive"] = prev.get("last_archive", 0)
+    st["last_disk"] = prev.get("last_disk", 0)
+    st["last_report"] = prev.get("last_report") or time.time()   # first week starts at install
+    # Publish fresh status before slow periodic jobs (archive, slow lane, weekly report) run.
+    save_state(st)
     if sw["archive"] and time.time() - st["last_archive"] >= ARCHIVE_EVERY_S:
         archive_idle_agents()
         st["last_archive"] = time.time()
-    st["last_disk"] = prev.get("last_disk", 0)
     if sw["memlog"] and time.time() - st["last_disk"] >= DISK_EVERY_S:
         # du over every project takes minutes, so it runs detached at low priority.
         subprocess.Popen(["/usr/bin/nice", "-n", "19", sys.executable, os.path.abspath(__file__), "disklog", "--snapshot"],
@@ -631,12 +706,15 @@ def cmd_watchdog(_args):
                          start_new_session=True)
         st["last_disk"] = time.time()
     slowlane_tick()
-    st["last_report"] = prev.get("last_report") or time.time()   # first week starts at install
     if sw["checks"] and time.time() - st["last_report"] >= REPORT_EVERY_S:
         try:
             text = "\n".join(report_lines(report(7)))
-            with open(os.path.join(STATE_DIR, "report-latest.txt"), "w") as f:
+            os.makedirs(STATE_DIR, exist_ok=True)
+            rep_path = os.path.join(STATE_DIR, "report-latest.txt")
+            rep_tmp = "%s.%d.tmp" % (rep_path, os.getpid())
+            with open(rep_tmp, "w") as f:
                 f.write(text + "\n")
+            os.replace(rep_tmp, rep_path)
             log("weekly report: " + text.replace("\n", " | "))
             notify(text.splitlines()[0] if text else "weekly report written")
         except Exception as e:   # a report bug must never stop the watchdog
@@ -664,53 +742,110 @@ def append_jsonl(path, row, max_bytes=20 * 1024 * 1024):
         f.write(json.dumps(row) + "\n")
 
 
-def probe(best):
+def probe(best, allow_drift=True, dt=60.0):
     """Time a fixed tiny workload, the kind every agent tool call does: three process spawns and a
-    fixed CPU loop. slow_x compares it with the best time seen. The best drifts up about 7% a day
-    so one unusually fast tick does not set the bar forever."""
+    fixed CPU loop. slow_x compares it with the best time seen. The best drifts up about 7% per
+    calm day so one unusually fast tick does not set the bar forever, and pauses drift under load."""
     spawn = []
     for _ in range(3):
         t = time.perf_counter()
-        subprocess.run(["/usr/bin/true"])
+        try:
+            subprocess.run(["/usr/bin/true"], timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
         spawn.append((time.perf_counter() - t) * 1000)
     t = time.perf_counter()
     x = 0
     for i in range(300000):
         x += i * i
     now = {"spawn_ms": sorted(spawn)[1], "cpu_ms": (time.perf_counter() - t) * 1000}
+    drift = 1.0 + (0.07 * min(max(dt, 0.0), 120.0) / 86400.0 if allow_drift else 0.0)
     new_best, ratios = {}, []
     for k, v in now.items():
-        b = min(v, best.get(k, v) * 1.00005)
+        prev_b = best.get(k) if isinstance(best, dict) else None
+        if not isinstance(prev_b, (int, float)) or prev_b <= 0:
+            prev_b = v
+        b = min(v, prev_b * drift)
         new_best[k] = b
-        ratios.append(v / b if b else 1.0)
+        ratios.append(v / b if b > 0 else 1.0)
     res = {k: round(v, 2) for k, v in now.items()}
     res["slow_x"] = round(sum(ratios) / len(ratios), 2)
     res["_best"] = new_best
     return res
 
 
+def read_bounded(resp, deadline, limit=65536):
+    """Read an HTTP response body within a hard wall-clock deadline and byte cap."""
+    chunks, total = [], 0
+    raw = getattr(getattr(resp, "fp", None), "raw", None)
+    sock = getattr(raw, "_sock", None)
+    read_fn = getattr(resp, "read1", resp.read)
+    while total < limit:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError("timed out")
+        if sock is not None:
+            try:
+                sock.settimeout(rem)
+            except OSError:
+                pass
+        chunk = read_fn(min(4096, limit - total))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    return b"".join(chunks)
+
+
 def secret_gate_check():
     if not SECRET_GATE_HEALTH:
         return {}
     t = time.perf_counter()
+    deadline = time.monotonic() + 5.0
     ms = lambda: round((time.perf_counter() - t) * 1000)
+    host = (urllib.parse.urlparse(SECRET_GATE_HEALTH).hostname or "").lower()
+    opener = (urllib.request.build_opener(urllib.request.ProxyHandler({}))
+              if host in ("127.0.0.1", "localhost", "::1")
+              else urllib.request.build_opener())
     try:
-        with urllib.request.urlopen(SECRET_GATE_HEALTH, timeout=5) as r:
-            code, body = r.status, r.read()
+        with opener.open(SECRET_GATE_HEALTH, timeout=5.0) as r:
+            code, body = r.status, read_bounded(r, deadline)
     except urllib.error.HTTPError as e:
-        code, body = e.code, e.read()
+        code = e.code
+        try:
+            with e:
+                body = read_bounded(e, deadline)
+        except Exception:
+            body = b""
     except Exception as e:
         reason = getattr(e, "reason", e)
-        return {"sg_ok": False, "sg_ms": ms(), "sg_err": (type(reason).__name__ if not isinstance(reason, str) else reason)[:60]}
+        name = type(reason).__name__ if not isinstance(reason, str) else reason
+        if "timeout" in name.lower() or "timed out" in str(reason).lower():
+            err = "timeout after 5 s"
+        else:
+            err = name[:60]
+        return {"sg_ok": False, "sg_state": "down", "sg_ms": ms(), "sg_err": err}
     try:
-        d = json.loads(body)
+        parsed = json.loads(body)
+        d = parsed if isinstance(parsed, dict) else {}
     except ValueError:
         d = {}
-    ok = code == 200 and d.get("ok", True) is not False and not d.get("degraded")
-    res = {"sg_ok": ok, "sg_ms": ms()}
+    comps = d.get("components")
+    bad = ([k for k, c in comps.items() if isinstance(c, dict) and c.get("ok") is False]
+           if isinstance(comps, dict) else [])
+    is_degraded = bool(d.get("degraded")) or d.get("status") == "degraded" or bool(bad)
+    ok = code == 200 and d.get("ok", True) is not False and not is_degraded
+    state = "ok" if ok else ("degraded" if (is_degraded or d.get("ok") is False) else "down")
+    res = {"sg_ok": ok, "sg_state": state, "sg_ms": ms()}
     if not ok:
-        bad = [k for k, c in (d.get("components") or {}).items() if isinstance(c, dict) and not c.get("ok")]
-        res["sg_err"] = ("HTTP %d" % code) + (" degraded: " + ", ".join(bad) if bad else "")
+        if bad:
+            res["sg_err"] = ("HTTP %d degraded: %s" % (code, ", ".join(bad)))[:80]
+        elif is_degraded:
+            res["sg_err"] = "HTTP %d degraded" % code
+        elif d.get("ok") is False:
+            res["sg_err"] = "HTTP %d ok=false" % code
+        else:
+            res["sg_err"] = "HTTP %d" % code
     return res
 
 
@@ -718,12 +853,16 @@ def parse_rfc3339(s):
     m = re.match(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d+)?(Z|[+-]\d\d:\d\d)$", s.strip())
     if not m:
         return None
-    frac = (m.group(2) or "")[:7]
+    # Python 3.9 fromisoformat only accepts 0, 3, or 6 fractional digits; Go RFC3339Nano drops trailing zeros.
+    frac = "." + m.group(2)[1:7].ljust(6, "0") if m.group(2) else ""
     tz = "+00:00" if m.group(3) == "Z" else m.group(3)
-    return datetime.datetime.fromisoformat(m.group(1) + frac + tz).timestamp()
+    try:
+        return datetime.datetime.fromisoformat(m.group(1) + frac + tz).timestamp()
+    except ValueError:
+        return None
 
 
-def docker_check(prev_chk):
+def docker_check(prev_chk, recent=True):
     """Docker answering inside the Colima VM, and the VM's clock against the Mac's. When the VM
     is starved of CPU its clock stops, then jumps when it catches up; that is a freeze."""
     if not DOCKER_CONTEXT:
@@ -733,7 +872,7 @@ def docker_check(prev_chk):
         out = subprocess.run([DOCKER, "--context", DOCKER_CONTEXT, "info", "--format", "{{.SystemTime}}"],
                              capture_output=True, text=True, timeout=10)
     except subprocess.TimeoutExpired:
-        return {"docker_ok": False, "docker_ms": 10000, "docker_err": "no answer in 10 s"}
+        return {"docker_ok": False, "docker_ms": round((time.perf_counter() - t) * 1000), "docker_err": "no answer in 10 s"}
     except OSError:
         return {"docker_ok": False, "docker_err": "%s not runnable" % DOCKER}
     ms = round((time.perf_counter() - t) * 1000)
@@ -744,39 +883,60 @@ def docker_check(prev_chk):
     res = {"docker_ok": True, "docker_ms": ms}
     if vm is not None:
         res["vm_skew_s"] = round(vm - (t0 + time.time()) / 2, 2)
-        if prev_chk.get("vm_skew_s") is not None:
+        if recent and prev_chk.get("vm_skew_s") is not None:
             res["vm_jump_s"] = round(res["vm_skew_s"] - prev_chk["vm_skew_s"], 2)
     return res
 
 
-SG_DAEMONS = ("mcp", "daemon", "serve", "server")
+SG_SERVERS = ("daemon", "serve", "server")
+SG_WAIT_MAX_S = 20 * 60   # `secret-gate request wait` defaults to 15 min for human Telegram approval
 
 
 def secret_gate_clients(procs):
     """Long-lived secret-gate MCP servers, and one-shot clients that have run too long (stuck)."""
+    has_child = {p["ppid"] for p in procs}
     mcp = stuck = 0
     for p in procs:
+        if p["stat"].startswith("Z"):
+            continue
         argv = p["cmd"].split()
         if not argv or os.path.basename(argv[0]) != "secret-gate":
             continue
-        if len(argv) > 1 and argv[1] in SG_DAEMONS:
+        i = 1
+        while i < len(argv) and argv[i].startswith("-"):
+            i += 1
+        sub = argv[i:i + 2]
+        if sub and sub[0] == "mcp":
             mcp += 1
+        elif sub and sub[0] in SG_SERVERS:
+            continue
+        elif sub[:2] == ["request", "wait"]:
+            if p["age"] >= max(SG_STUCK_AGE_S, SG_WAIT_MAX_S):
+                stuck += 1
+        elif sub and (sub[0] in ("exec", "ssh") or sub[:2] in (["attachment", "exec"], ["otp", "exec"])):
+            # Once exec/ssh has spawned its child command, secret-gate is waiting on the child, not stuck.
+            if p["pid"] not in has_child and p["age"] >= SG_STUCK_AGE_S:
+                stuck += 1
         elif p["age"] >= SG_STUCK_AGE_S:
             stuck += 1
     return {"sg_mcp": mcp, "sg_stuck": stuck}
 
 
-def run_checks(prev, procs):
-    chk = probe(prev.get("probe_best") or {})
-    chk.update(secret_gate_check())
-    chk.update(docker_check(prev.get("checks") or {}))
+def run_checks(prev, procs, allow_drift=True, dt=60.0, recent=True):
+    chk = probe(prev.get("probe_best") or {}, allow_drift=allow_drift, dt=dt)
+    # Run the two blocking network/VM checks in parallel so worst case is max(5s, 10s), not 15s+.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f_sg = pool.submit(secret_gate_check)
+        f_dk = pool.submit(docker_check, prev.get("checks") or {}, recent)
+        chk.update(f_sg.result())
+        chk.update(f_dk.result())
     chk.update(secret_gate_clients(procs))
     return chk
 
 
 def probe_level(st):
     """Sustained tool slowness raises the level, so the gate reacts to what agents actually feel."""
-    hist = [x for x in st.get("probe_hist") or [] if x is not None]
+    hist = [x for x in st.get("probe_hist") or [] if isinstance(x, (int, float))]
     if len(hist) < PROBE_SUSTAIN:
         return
     med = sorted(hist)[len(hist) // 2]
@@ -790,13 +950,22 @@ def probe_level(st):
 
 
 def log_check_changes(old, new):
-    for key, name in (("sg_ok", "secret-gate"), ("docker_ok", "docker")):
-        if key not in new or old.get(key, True) == new[key]:
-            continue
-        err = new.get(key.replace("_ok", "_err"), "")
-        log("health %s %s%s" % (name, "recovered" if new[key] else "DOWN", ": " + err if err else ""))
-        if not new[key]:
-            notify("%s is not answering: %s" % (name, err))
+    if "sg_ok" in new:
+        old_state = old.get("sg_state") or ("ok" if old.get("sg_ok", True) else "down")
+        new_state = new.get("sg_state") or ("ok" if new["sg_ok"] else "down")
+        if old_state != new_state:
+            err = new.get("sg_err", "")
+            label = "recovered" if new_state == "ok" else new_state.upper()
+            log("health secret-gate %s%s" % (label, ": " + err if err else ""))
+            if new_state == "degraded":
+                notify("secret-gate is degraded: %s" % err)
+            elif new_state == "down":
+                notify("secret-gate is not answering: %s" % err)
+    if "docker_ok" in new and old.get("docker_ok", True) != new["docker_ok"]:
+        err = new.get("docker_err", "")
+        log("health docker %s%s" % ("recovered" if new["docker_ok"] else "DOWN", ": " + err if err else ""))
+        if not new["docker_ok"]:
+            notify("docker is not answering: %s" % err)
     jump = new.get("vm_jump_s")
     if jump is not None and abs(jump) >= VM_JUMP_S:
         log("health vm clock jumped %+.1fs (Colima VM froze)" % jump)
@@ -809,11 +978,14 @@ def checks_line(c):
     if "slow_x" in c:
         parts.append("tools %.1fx (spawn %.1f ms, cpu %.0f ms)" % (c["slow_x"], c["spawn_ms"], c["cpu_ms"]))
     if "sg_ok" in c:
-        parts.append("secret-gate %s %s ms" % ("ok" if c["sg_ok"] else "DOWN (%s)" % c.get("sg_err", ""), c.get("sg_ms")))
+        st = c.get("sg_state") or ("ok" if c["sg_ok"] else "down")
+        lbl = "ok" if c["sg_ok"] else "%s (%s)" % (st.upper(), c.get("sg_err", ""))
+        ms = " %s ms" % c["sg_ms"] if c.get("sg_ms") is not None else ""
+        parts.append("secret-gate %s%s" % (lbl, ms))
     if "docker_ok" in c:
         vm = ", VM clock %+.1f s" % c["vm_jump_s"] if c.get("vm_jump_s") is not None else ""
-        parts.append("docker %s %s ms%s" % ("ok" if c["docker_ok"] else "DOWN (%s)" % c.get("docker_err", ""),
-                                          c.get("docker_ms"), vm))
+        ms = " %s ms" % c["docker_ms"] if c.get("docker_ms") is not None else ""
+        parts.append("docker %s%s%s" % ("ok" if c["docker_ok"] else "DOWN (%s)" % c.get("docker_err", ""), ms, vm))
     if "sg_stuck" in c:
         parts.append("stuck clients %d" % c["sg_stuck"])
     return "  ".join(parts)
@@ -822,14 +994,20 @@ def checks_line(c):
 def cmd_checks(args):
     if "--now" in args:
         prev = load_state()
-        c = run_checks(prev, processes())
+        prev_ts = prev.get("ts") if isinstance(prev.get("ts"), (int, float)) else 0
+        recent = 0 < time.time() - prev_ts < 300
+        c = run_checks(prev, processes(), allow_drift=False, recent=recent)
         c.pop("_best")
     else:
         c = load_state().get("checks") or {}
     if "--json" in args:
         print(json.dumps(c))
+    elif c:
+        print(checks_line(c))
+    elif not switches()["checks"]:
+        print("checks are switched off (turn on with `server-pressure on checks`, or try --now)")
     else:
-        print(checks_line(c) if c else "no checks yet (the watchdog runs them every minute; try --now)")
+        print("no checks yet (the watchdog runs them every minute; try --now)")
     return 0
 
 
@@ -846,14 +1024,21 @@ def read_lines(path):
     return out
 
 
+def is_num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
 def report(days):
     now = time.time()
     since = now - days * 86400
     trans = []
     for line in read_lines(LOG):
-        m = re.match(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) level \S+ -> (\w+)", line)
+        m = re.match(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) level \S+ -> (green|yellow|red)\b", line)
         if m:
-            trans.append((time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S")), m.group(2)))
+            try:
+                trans.append((time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S")), m.group(2)))
+            except (ValueError, OverflowError):
+                continue
     trans.sort()
     secs = {"green": 0.0, "yellow": 0.0, "red": 0.0}
     reds = []
@@ -872,20 +1057,22 @@ def report(days):
             r = json.loads(line)
         except ValueError:
             continue
-        if r.get("ts", 0) >= since:
+        if isinstance(r, dict) and is_num(r.get("ts")) and since <= r["ts"] <= now + 60:
             rows.append(r)
     rows.sort(key=lambda r: r["ts"])
     down = {"sg_ok": 0.0, "docker_ok": 0.0}
     for i, r in enumerate(rows):
-        gap = min((rows[i + 1]["ts"] if i + 1 < len(rows) else now) - r["ts"], 120)
+        nxt = rows[i + 1]["ts"] if i + 1 < len(rows) else now
+        gap = max(0.0, min(nxt - r["ts"], 120.0))
         for k in down:
             if r.get(k) is False:
                 down[k] += gap
     slow = {}
     for r in rows:
-        if r.get("slow_x") is not None:
-            slow.setdefault(r["level"], []).append(r["slow_x"])
-    jumps = [r["vm_jump_s"] for r in rows if r.get("vm_jump_s") is not None and abs(r["vm_jump_s"]) >= VM_JUMP_S]
+        lv = r.get("level")
+        if lv in ("green", "yellow", "red") and is_num(r.get("slow_x")):
+            slow.setdefault(lv, []).append(r["slow_x"])
+    jumps = [r["vm_jump_s"] for r in rows if is_num(r.get("vm_jump_s")) and abs(r["vm_jump_s"]) >= VM_JUMP_S]
     g = pct(slow.get("green", []), 0.5)
     rd = pct(slow.get("red", []), 0.5)
     return {
@@ -899,13 +1086,13 @@ def report(days):
         "secret_gate_down_min": round(down["sg_ok"] / 60),
         "docker_down_min": round(down["docker_ok"] / 60),
         "vm_freezes": len(jumps), "vm_worst_jump_s": max((abs(j) for j in jumps), default=0),
-        "stuck_clients_max": max((r.get("sg_stuck", 0) for r in rows), default=0),
-        "slow_lane_max": max((r.get("slow_lane", 0) for r in rows), default=0),
+        "stuck_clients_max": max((int(r["sg_stuck"]) for r in rows if is_num(r.get("sg_stuck"))), default=0),
+        "slow_lane_max": max((int(r["slow_lane"]) for r in rows if is_num(r.get("slow_lane"))), default=0),
     }
 
 
 def report_lines(r):
-    lines = ["Last %d days: red %.1f%% of the time (%d spells, median %.0f min, longest %d min), yellow %.1f%%." % (
+    lines = ["Last %g days: red %.1f%% of the time (%d spells, median %.0f min, longest %d min), yellow %.1f%%." % (
         r["days"], r["level_pct"].get("red", 0), r["red_episodes"], r["red_median_min"], r["red_longest_min"],
         r["level_pct"].get("yellow", 0))]
     ts = r["tools_slow_x"]
@@ -913,6 +1100,7 @@ def report_lines(r):
         lines.append("Tool speed vs best: " + ", ".join("%s %.1fx (p90 %.1fx)" % (lv, ts[lv]["median"], ts[lv]["p90"])
                                                         for lv in ("green", "yellow", "red") if lv in ts) +
                      ("; red makes tools %.1fx slower than green" % r["red_tool_penalty"] if r["red_tool_penalty"] else "") + ".")
+    if r["check_ticks"]:
         lines.append("Shared services: Secret Gate down %d min, Docker not answering %d min, %d VM freeze(s)%s, "
                      "up to %d stuck secret-gate client(s)." % (
                          r["secret_gate_down_min"], r["docker_down_min"], r["vm_freezes"],
@@ -923,7 +1111,17 @@ def report_lines(r):
 
 
 def cmd_report(args):
-    days = float(args[args.index("--days") + 1]) if "--days" in args else 7
+    raw_days, err = opt_val(args, "--days", "7")
+    if err:
+        print(err)
+        return 2
+    try:
+        days = float(raw_days)
+        if days <= 0:
+            raise ValueError
+    except ValueError:
+        print("invalid --days %r (expected positive number)" % raw_days)
+        return 2
     r = report(days)
     print(json.dumps(r) if "--json" in args else "\n".join(report_lines(r)))
     return 0
@@ -932,50 +1130,83 @@ def cmd_report(args):
 # ---------------------------------------------------------------- slow lane
 
 TASKPOLICY = "/usr/sbin/taskpolicy"
+VALID_PREFIX = re.compile(r"^[0-9A-Za-z_-]+$")
 
 
-def resolve_agent(prefix):
-    files = glob.glob(os.path.join(HOME, ".paseo/agents/*/%s*.json" % prefix))
-    ids = sorted({os.path.basename(f)[:-5] for f in files})
-    return ids[0] if len(ids) == 1 else None, ids
+def resolve_agent(prefix, extra_ids=None):
+    if not prefix or not VALID_PREFIX.match(prefix):
+        return None, []
+    files = glob.glob(os.path.join(HOME, ".paseo/agents/*/%s*.json" % glob.escape(prefix)))
+    ids = {os.path.basename(f)[:-5] for f in files}
+    for eid in (extra_ids or ()):
+        if eid.startswith(prefix):
+            ids.add(eid)
+    ordered = sorted(ids)
+    return ordered[0] if len(ordered) == 1 else None, ordered
 
 
-def agent_trees(ids):
+def slow_lane_rows(lane=None):
+    lane = load_json(SLOWLANE) if lane is None else lane
+    rows = []
+    for agent_id, v in sorted(lane.items(), key=lambda kv: -(kv[1].get("since", 0) if isinstance(kv[1], dict) else 0)):
+        if not isinstance(v, dict):
+            continue
+        rows.append({
+            "id": agent_id,
+            "shortId": agent_id[:8],
+            "title": str(v.get("title") or ""),
+            "since": float(v.get("since") or 0),
+        })
+    return rows
+
+
+def agent_trees(ids, report_ambiguous=False):
     """Paseo agent id -> pids of its CLI process and every descendant."""
     procs = usage_processes()
     kids = {}
     for pid, v in procs.items():
         kids.setdefault(v[0], []).append(pid)
     daemons = [p for p, v in procs.items() if v[3].startswith("Paseo Daemon")]
+    ancestors = set()
+    for d in daemons:
+        p = procs[d][0]
+        while p in procs and p != 1:
+            ancestors.add(p)
+            p = procs[p][0]
+    forbidden = set(daemons) | ancestors | {1, os.getpid()}
     clis = [p for d in daemons for p in kids.get(d, [])
             if AGENT_CLI.match(procs[p][3]) and " serve" not in procs[p][3]]
     if not clis:
-        return {}
+        return ({}, set()) if report_ambiguous else {}
     try:
         agents = json.loads(sh(PASEO, "ls", "-g", "--background", "--json", timeout=30))
     except ValueError:
-        return {}
-    files = open_files(clis)
-    records, out = {}, {}
+        return ({}, set()) if report_ambiguous else {}
+    matched, ambig_ids = match_clis(clis, procs, agents)
+    out = {}
     for pid in clis:
-        cwd, opened = files[pid]
-        agent, _ = match_agent(os.path.basename(procs[pid][3].split()[0]), cwd, opened, agents, records)
+        agent, _ = matched.get(pid, (None, 0))
         if agent and agent["id"] in ids:
             tree, stack = [], [pid]
             while stack:
                 p = stack.pop()
+                if p in forbidden:
+                    continue
                 tree.append(p)
                 stack.extend(kids.get(p, []))
             out.setdefault(agent["id"], []).extend(tree)
-    return out
+    return (out, ambig_ids & set(ids)) if report_ambiguous else out
 
 
 def set_background(pids, on):
     n = 0
     for pid in pids:
-        if subprocess.run([TASKPOLICY, "-b" if on else "-B", "-p", str(pid)],
-                          capture_output=True).returncode == 0:
-            n += 1
+        try:
+            if subprocess.run([TASKPOLICY, "-b" if on else "-B", "-p", str(pid)],
+                              capture_output=True, timeout=5).returncode == 0:
+                n += 1
+        except (OSError, subprocess.TimeoutExpired):
+            pass
     return n
 
 
@@ -983,54 +1214,79 @@ def slowlane_tick():
     lane = load_json(SLOWLANE)
     if not lane:
         return
-    gone = [i for i in lane if not agent_record(i)]
-    for i in gone:
-        lane.pop(i)
-        log("slow lane: dropped %s (thread no longer exists)" % i[:8])
+    gone = []
+    for i in list(lane):
+        rec = agent_record(i)
+        if not rec or rec.get("archivedAt"):
+            gone.append((i, "archived" if rec else "no longer exists"))
+    for i, why in gone:
+        lane.pop(i, None)
+        log("slow lane: dropped %s (thread %s)" % (i[:8], why))
     if gone:
         save_json(SLOWLANE, lane)
+    if not lane:
+        return
     for agent_id, pids in agent_trees(set(lane)).items():
         set_background(pids, True)
 
 
 def save_json(path, data):
     os.makedirs(STATE_DIR, exist_ok=True)
-    tmp = path + ".tmp"
+    tmp = "%s.%d.tmp" % (path, os.getpid())
     with open(tmp, "w") as f:
         json.dump(data, f, indent=1)
     os.replace(tmp, path)
 
 
 def cmd_slow(args, on=True):
+    as_json = "--json" in args
+    pos = [a for a in args if a != "--json"]
     lane = load_json(SLOWLANE)
-    if not args:
+    if not pos:
         if not on:
             print("usage: server-pressure fast <agent-id> ...")
             return 2
-        if not lane:
+        rows = slow_lane_rows(lane)
+        if as_json:
+            print(json.dumps(rows))
+            return 0
+        if not rows:
             print("slow lane is empty")
-        for i, v in lane.items():
-            print("%s  since %s  %s" % (i[:8], time.strftime("%m-%d %H:%M", time.localtime(v["since"])), v.get("title", "")[:70]))
+        for r in rows:
+            print("%s  since %s  %s" % (r["shortId"], time.strftime("%m-%d %H:%M", time.localtime(r["since"])), r["title"][:70]))
         return 0
     ids = []
-    for a in args:
-        agent_id, matches = resolve_agent(a)
+    extra = set(lane) if not on else None
+    for a in pos:
+        agent_id, matches = resolve_agent(a, extra_ids=extra)
         if not agent_id:
-            print("%s: %s" % (a, "no such thread" if not matches else "ambiguous (%d matches)" % len(matches)))
+            if not matches:
+                msg = "no such thread"
+            else:
+                sample_ids = ", ".join(m[:8] for m in matches[:5])
+                more = ", ..." if len(matches) > 5 else ""
+                msg = "ambiguous (%d matches: %s%s)" % (len(matches), sample_ids, more)
+            print("%s: %s" % (a, msg))
             return 2
         ids.append(agent_id)
-    trees = agent_trees(set(ids))
+    trees, ambiguous = agent_trees(set(ids), report_ambiguous=True)
     for agent_id in ids:
-        title = (agent_record(agent_id) or {}).get("title") or ""
+        rec = agent_record(agent_id) or {}
+        title = rec.get("title") or (lane.get(agent_id) or {}).get("title") or ""
         if on:
             lane[agent_id] = {"since": time.time(), "title": title}
         else:
             lane.pop(agent_id, None)
         n = set_background(trees.get(agent_id, []), on)
         log("slow lane %s %s (%d processes): %s" % ("add" if on else "remove", agent_id[:8], n, title[:80]))
+        note = ""
+        if not n:
+            if agent_id in ambiguous:
+                note = " (multiple live processes share this folder; skipped to avoid slowing the wrong thread)"
+            elif on:
+                note = " (no live process; applied when it starts)"
         print("%s %s: %d process(es) now %s%s" % ("slow" if on else "fast", agent_id[:8], n,
-                                                  "background priority" if on else "normal priority",
-                                                  "" if n else " (no live process; applied when it starts)" if on else ""))
+                                                  "background priority" if on else "normal priority", note))
     save_json(SLOWLANE, lane)
     return 0
 
@@ -1110,27 +1366,108 @@ def open_files(pids):
 
 
 CLI_PROVIDER = {"agy": "antigravity"}   # CLI name -> Paseo provider prefix, where they differ
+PASEO_ID_RE = re.compile(r'\bPASEO_AGENT_ID="?([0-9A-Za-z_-]+)"?')
 
 
-def match_agent(cli, cwd, files, agents, records):
-    """Paseo agent for one CLI process: same provider and cwd, then its open session file, then the one running."""
-    provider = CLI_PROVIDER.get(cli, cli)
-    cands = [a for a in agents if os.path.expanduser(a.get("cwd") or "") == cwd
-             and (a.get("provider") or "").split("/")[0] == provider]
-    if len(cands) > 1:
-        for a in cands:
-            if a["id"] not in records:
-                records[a["id"]] = agent_record(a["id"]) or {}
-        by_file = [a for a in cands
-                   if (records[a["id"]].get("persistence") or {}).get("nativeHandle") in files]
-        if len(by_file) == 1:
-            return by_file[0], 1
-        running = [a for a in cands if a.get("status") == "running"]
-        if len(running) == 1:
-            return running[0], len(cands)
-    if len(cands) == 1:
-        return cands[0], 1
-    return None, len(cands)
+def env_agent_ids(pids):
+    """pid -> PASEO_AGENT_ID from process environment or argv (never logged)."""
+    res = {}
+    if not pids:
+        return res
+    out = sh("/bin/ps", "eww", "-o", "pid=,command=", "-p", ",".join(map(str, pids)), timeout=15)
+    for line in out.splitlines():
+        f = line.strip().split(None, 1)
+        if len(f) == 2 and f[0].isdigit():
+            m = PASEO_ID_RE.search(f[1])
+            if m:
+                res[int(f[0])] = m.group(1)
+    return res
+
+
+def canon_path(path):
+    if not path:
+        return ""
+    return os.path.realpath(os.path.expanduser(path))
+
+
+def match_clis(clis, procs, agents, files=None):
+    """Match live CLI pids to Paseo agents without misattributing siblings in the same folder.
+    Returns (pid -> (agent_or_None, cand_count), ambiguous_agent_ids)."""
+    by_id = {a["id"]: a for a in agents if isinstance(a, dict) and a.get("id")}
+    env_ids = env_agent_ids(clis)
+    matched, claimed = {}, set()
+
+    # Pass 1: exact PASEO_AGENT_ID from process env or command line (agy, codex, omp, claude).
+    for pid in clis:
+        aid = env_ids.get(pid)
+        if not aid:
+            m = PASEO_ID_RE.search(procs[pid][3])
+            aid = m.group(1) if m else None
+        if aid and aid in by_id:
+            matched[pid] = (by_id[aid], 1)
+            claimed.add(aid)
+
+    rem = [p for p in clis if p not in matched]
+    if not rem:
+        return matched, set()
+
+    files = open_files(rem) if files is None else files
+    # Closed Paseo agents do not own a live CLI process.
+    open_agents = [a for a in agents if isinstance(a, dict) and a.get("id") not in claimed
+                   and a.get("status") != "closed"]
+    records = {}
+
+    # Pass 2: exact open session file (nativeHandle).
+    still = []
+    for pid in rem:
+        cwd, opened = files.get(pid, (None, set()))
+        cli = os.path.basename(procs[pid][3].split()[0])
+        provider = CLI_PROVIDER.get(cli, cli)
+        ccwd = canon_path(cwd)
+        cands = [a for a in open_agents if a["id"] not in claimed
+                 and canon_path(a.get("cwd")) == ccwd
+                 and (a.get("provider") or "").split("/")[0] == provider]
+        if len(cands) > 1 and opened:
+            opened_canon = {canon_path(p) for p in opened}
+            for a in cands:
+                if a["id"] not in records:
+                    records[a["id"]] = agent_record(a["id"]) or {}
+            by_file = [a for a in cands
+                       if (records[a["id"]].get("persistence") or {}).get("nativeHandle") in opened
+                       or canon_path((records[a["id"]].get("persistence") or {}).get("nativeHandle")) in opened_canon]
+            if len(by_file) == 1:
+                matched[pid] = (by_file[0], 1)
+                claimed.add(by_file[0]["id"])
+                continue
+        still.append((pid, provider, ccwd))
+
+    # Pass 3: group remaining unmatched PIDs by (provider, cwd) so two live siblings never both match one agent.
+    groups = {}
+    for pid, provider, ccwd in still:
+        groups.setdefault((provider, ccwd), []).append(pid)
+
+    ambig_ids = set()
+    for (provider, ccwd), gpids in groups.items():
+        cands = [a for a in open_agents if a["id"] not in claimed
+                 and canon_path(a.get("cwd")) == ccwd
+                 and (a.get("provider") or "").split("/")[0] == provider]
+        if len(gpids) == 1 and len(cands) == 1:
+            matched[gpids[0]] = (cands[0], 1)
+            claimed.add(cands[0]["id"])
+        elif len(gpids) == 1 and len(cands) > 1:
+            running = [a for a in cands if a.get("status") == "running"]
+            if len(running) == 1:
+                matched[gpids[0]] = (running[0], len(cands))
+                claimed.add(running[0]["id"])
+            else:
+                matched[gpids[0]] = (None, len(cands))
+                ambig_ids.update(a["id"] for a in cands)
+        else:
+            for pid in gpids:
+                matched[pid] = (None, len(cands))
+            if len(gpids) > 1:
+                ambig_ids.update(a["id"] for a in cands)
+    return matched, ambig_ids
 
 
 def short_cmd(cmd):
@@ -1140,7 +1477,8 @@ def short_cmd(cmd):
 def load_json(path):
     try:
         with open(path) as f:
-            return json.load(f)
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
 
@@ -1226,11 +1564,12 @@ def memlog_tick(st):
         except ValueError:
             agents = []
     files = open_files(clis)
-    records, rows = {}, []
+    matched, _ = match_clis(clis, procs, agents, files=files)
+    rows = []
     for pid in clis:
-        cwd, opened = files[pid]
+        cwd, _ = files[pid]
         cli = os.path.basename(procs[pid][3].split()[0])
-        agent, cands = match_agent(cli, cwd, opened, agents, records)
+        agent, cands = matched.get(pid, (None, 0))
         mb, n = rss(pid)
         cores, gpct = usage(pid)
         rows.append({"pid": pid, "cli": cli,
@@ -1253,12 +1592,9 @@ def memlog_tick(st):
         f.write(json.dumps({"ts": int(now), "level": st["level"], "avail": st["mem_available_pct"],
                             "ncpu": ncpu, "cpu": sys_cpu, "short_cpu": short_cpu, "gpu_util": gpu_utilization(),
                             "agents": rows, "other": sorted(keep.values(), key=lambda u: -u["mb"])}) + "\n")
-    tmp = MEMLOG_PREV + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump({"ts": now, "ticks": ticks,
-                   "cpu": {str(p): [v[2], v[3][:40]] for p, v in procs.items()},
-                   "gpu": {str(p): ns for p, ns in gpu.items()}}, f)
-    os.replace(tmp, MEMLOG_PREV)
+    save_json(MEMLOG_PREV, {"ts": now, "ticks": ticks,
+                            "cpu": {str(p): [v[2], v[3][:40]] for p, v in procs.items()},
+                            "gpu": {str(p): ns for p, ns in gpu.items()}})
 
 
 def pct(values, q):

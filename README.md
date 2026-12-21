@@ -7,7 +7,7 @@ A Paseo plugin and a small macOS watchdog for a Mac that runs many coding agents
 - leftover test browsers get closed, and
 - idle subagents get archived.
 
-The plugin shows the current level and lets you turn each of these on or off.
+The plugin shows the current level, health checks, and slow-lane threads, and lets you turn each control on or off.
 
 It was built for a 16 GB M1 Pro that runs a Paseo daemon with a dozen or more Oh My Pi, Claude Code, and Codex sessions. The defaults fit that kind of machine, and you can change every limit.
 
@@ -61,7 +61,7 @@ git -C ~/src/paseo-server-load pull && ~/src/paseo-server-load/tools/install.sh
 paseo plugin install git:nerveband/paseo-server-load
 ```
 
-You need Paseo 0.13.0 or later. The plugin shows up as **Server Load** in the sidebar and the Command Center.
+You need Paseo 0.13.0 or later. Open **Server Load** from the Command Center, or turn on **Show in sidebar** in the plugin's settings.
 
 ## Watch several Macs
 
@@ -82,7 +82,7 @@ The Server Load screen has a button for each Mac at the top. Tap one to switch. 
 | yellow | kernel pressure warn, free memory ≤ 20%, swap-in ≥ 8 MB/s, or load ≥ 2 × cores | one heavy job at a time; new agents wait above 16 running agents |
 | green | anything else | new agents wait above 24 running agents |
 
-When the **checks** switch is on, the level also follows how slow tools feel: if the tool probe (below) runs 3 or more times slower than its best for three ticks in a row (the median of the last three), the level is at least yellow; 8 or more times slower makes it red.
+When the **checks** switch is on, the level also follows how slow tools feel: if the tool probe (below) runs 3 or more times slower than its best across at least two of the last three ticks (the median of the last three), the level is at least yellow; 8 or more times slower makes it red.
 
 The level leaves red only after two calm checks in a row, so it doesn't flip back and forth.
 
@@ -95,7 +95,7 @@ server-pressure off [all|gate|pause|reap|archive|checks|memlog ...]
 server-pressure on  [all|gate|pause|reap|archive|checks|memlog ...]
 server-pressure checks [--json] [--now]
 server-pressure report [--days N] [--json]
-server-pressure slow [<agent-id> ...]
+server-pressure slow [--json] [<agent-id> ...]
 server-pressure fast <agent-id> ...
 server-pressure memlog [--json]
 server-pressure disklog [--json] [--snapshot]
@@ -147,9 +147,9 @@ Every setting is optional. Unknown settings or bad values are skipped, and the p
 }
 ```
 
-An empty `secret_gate_health_url` or `docker_context` turns that check off.
+An empty `secret_gate_health_url` or `docker_context` turns that check off. `probe_yellow_x` and `probe_red_x` must be greater than 1; `vm_clock_jump_seconds` and `stuck_client_seconds` must be greater than 0.
 
-`spawn_cap_*` counts agent programs (omp, claude, codex, pi, opencode, antigravity) that the Paseo daemon started.
+`spawn_cap_*` counts agent programs (omp, claude, codex, pi, opencode, antigravity, agy) that the Paseo daemon started.
 
 `disk_groups` replaces the folders the disk snapshot sizes: group name → list of globs, one row per match. A match that contains another match in the same group is dropped, so `~/src/*` plus `~/src/client/*` lists each client project once instead of `~/src/client` as a whole. The default covers projects under `~/src`, `~/worktrees`, private folders (`~/.local/share/*-private/*` and `/Volumes/*/wavedepth-private/*`), agent data (Paseo, omp, Codex, Gemini, Claude, pi, Aside), caches, and `~/state`, `~/tmp`, Dropbox, Downloads, and Movies.
 
@@ -161,17 +161,19 @@ An empty `secret_gate_health_url` or `docker_context` turns that check off.
 - **archive**: archives Paseo subagents (agents with a parent-agent label) when both the subagent and its parent have been idle for `archive_subagent_idle_hours`. It never archives an agent you started. Each archive is logged to `~/.local/state/server-pressure/archived.jsonl`. `restore`, or the plugin's **Restore** button, runs `paseo agent reload`, which brings the agent back with its history and sends no prompt.
 - **memlog**: off by default and not included in `all`. While on, every watchdog tick appends one line to `~/.local/state/server-pressure/memlog.jsonl` for each Paseo agent's process tree (matched to its thread by provider and working folder, then open session file, then running status): resident memory, CPU cores used since the last tick, and share of GPU time. It also records the biggest other process trees by memory, CPU, and GPU, the whole machine's busy cores, and the GPU's utilization. `server-pressure memlog` summarizes it: each agent's peak memory and cores, CPU and GPU minutes, how many agents passed 1, 2, and 4 GB or 1, 2, and 4 cores, and whole-machine CPU and GPU percentiles. Memory is RSS, so shared libraries count once per process. Per-agent CPU counts processes alive at a sample; jobs that start and finish between samples only show in the whole-machine CPU (from the kernel's CPU ticks), which the summary reports as short-job core-minutes. GPU time per process comes from the GPU driver's per-client counters (`ioreg`), so no root is needed. GPU utilization is a point sample each minute. Once a day while memlog is on, the watchdog also starts a low-priority disk snapshot (`du` over the `disk_groups` folders, a few minutes) that appends to `~/.local/state/server-pressure/disklog.jsonl`: size of each folder, how many Paseo threads ran in it (all time and the last 30 days), and free space on every mounted volume. `server-pressure disklog` shows the latest sizes, GB per thread, and which folders grew most since the first snapshot; `disklog --snapshot` takes one now.
 
-- **checks**: on by default and part of `all`. Every watchdog tick runs four quick checks (about 0.2 s together) and appends them to `~/.local/state/server-pressure/checks.jsonl`:
-  - **Tool probe**: three process spawns and a fixed CPU loop, timed against the best time seen (the best drifts up about 7% a day). `slow_x` is how many times slower tools are right now. A 12-second test with 30 busy processes measured about 6×.
-  - **Secret Gate**: `GET secret_gate_health_url` with a 5-second timeout. HTTP 503, `"degraded": true`, or no answer counts as down.
-  - **Docker**: `docker --context colima info` with a 10-second timeout, plus the VM's clock against the Mac's. A starved VM's clock stops and then jumps when it catches up; a jump of `vm_clock_jump_seconds` or more is logged as a VM freeze.
-  - **Stuck secret-gate clients**: one-shot `secret-gate` commands running longer than `stuck_client_seconds` (MCP servers do not count).
+- **checks**: on by default and part of `all`. Every watchdog tick runs four quick checks (about 0.2 s together; Secret Gate and Docker run in parallel so the worst case when both hang is 10 s) and appends them to `~/.local/state/server-pressure/checks.jsonl` (rotated at 20 MB):
+  - **Tool probe**: three process spawns and a fixed CPU loop, timed against the best time seen. The best drifts up about 7% per calm day (when the level is green and load is below the core count) so one unusually fast tick does not set the bar forever, and pauses drift under load so a long overload cannot hide slowness. `slow_x` is how many times slower tools are right now. A 12-second test with 30 busy processes measured about 6×.
+  - **Secret Gate**: `GET secret_gate_health_url` with a hard 5-second total deadline (bypassing proxies for localhost). HTTP 503, `"ok": false`, `"degraded": true`, or unhealthy components count as degraded; connection errors, timeouts, or other non-200 replies count as down.
+  - **Docker**: `docker --context colima info` with a 10-second timeout, plus the VM's clock against the Mac's across consecutive recent ticks. A starved VM's clock stops and then jumps when it catches up; a jump of `vm_clock_jump_seconds` or more is logged as a VM freeze.
+  - **Stuck secret-gate clients**: one-shot `secret-gate` commands running longer than `stuck_client_seconds`. Long-lived MCP servers (`mcp`, even with leading flags like `--json`), the cache daemon (`daemon`), active `request wait` approval waits (up to 20 minutes), and `exec`/`ssh` wrappers that have already started their child command do not count as stuck.
 
-  Secret Gate or Docker going down or recovering, VM freezes, and stuck clients are logged as `health ...` lines, and going down also posts a notification. `server-pressure checks` shows the last tick (`--now` runs them now). `server-pressure report` sums up the last 7 days: time in each level, red spells, tool slowdown by level, and minutes each shared service was down. Once a week the watchdog writes that summary to the log and to `~/.local/state/server-pressure/report-latest.txt`, and posts a notification.
+  Secret Gate or Docker going down, becoming degraded, or recovering, VM freezes, and stuck clients are logged as `health ...` lines, and degraded or down states also post a notification. `server-pressure checks` shows the last tick (`--now` runs them now). `server-pressure report` sums up the last 7 days: time in each level, red spells, tool slowdown by level, and minutes each shared service was down. Once a week the watchdog writes that summary to the log and to `~/.local/state/server-pressure/report-latest.txt`, and posts a notification.
 
 ## Slow lane
 
-`server-pressure slow <agent-id>` gives a Paseo thread and every process it starts macOS background priority (`taskpolicy -b`): it runs on the efficiency cores, behind everything else, with throttled disk access. Model time runs in the cloud and is not affected. A fixed CPU loop ran 6× slower in the slow lane on an idle Mac. The watchdog reapplies it every minute so new child processes join, and drops threads that no longer exist. `server-pressure fast <agent-id>` takes a thread out right away. `server-pressure slow` with no ids lists the slow lane. Threads are matched to processes the same way as memlog.
+`server-pressure slow <agent-id>` gives a Paseo thread and every process it starts macOS background priority (`taskpolicy -b`): it runs on the efficiency cores, behind everything else, with throttled disk access. Model time runs in the cloud and is not affected. A fixed CPU loop ran 6× slower in the slow lane on an idle Mac. The watchdog reapplies it every minute so new child processes join, and drops threads that are archived or no longer exist. `server-pressure fast <agent-id>` takes a thread out right away (and can also remove a deleted thread's entry). `server-pressure slow` with no ids lists the slow lane (`--json` for JSON). You can also view, add, and remove slow-lane threads from the Server Load screen in Paseo.
+
+Threads are matched to live CLI processes by `PASEO_AGENT_ID` when present (Antigravity, Codex, Oh My Pi, Claude), then by open session file, then by unique open agent in that folder. If multiple live processes share a folder and cannot be told apart, the slow lane skips them rather than risk slowing the wrong thread.
 
 Every action is logged to `~/Library/Logs/server-pressure.log`.
 
