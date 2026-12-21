@@ -8,13 +8,17 @@ import {
   FEATURES,
   SSH_HOST,
   type ArchivedAgent,
+  type HealthChecks,
   type Machine,
   type PressureStatus,
+  type SlowLaneThread,
   type getArchivedAgents,
   type getPressureStatus,
   type machinesSettings,
   type restoreArchivedAgent,
+  type runHealthChecks,
   type setPressureFeatures,
+  type setSlowLane,
 } from "../shared/pressure";
 
 const run = promisify(execFile);
@@ -53,9 +57,9 @@ function resolveTarget(machine: Machine): Target {
         try {
           return (await run(command, args, { timeout: 20_000 })).stdout;
         } catch (error) {
-          const e = error as NodeJS.ErrnoException & { stderr?: string };
+          const e = error as NodeJS.ErrnoException & { stderr?: string; stdout?: string };
           if (e.code === "ENOENT" || e.code === "EACCES") throw new RunError("not-installed", `${command} was not found.`);
-          throw new RunError("failed", lastLine(e.stderr) || e.message);
+          throw new RunError("failed", lastLine(e.stderr) || lastLine(e.stdout) || e.message);
         }
       },
     };
@@ -73,12 +77,12 @@ function resolveTarget(machine: Machine): Target {
         const sshArgs = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", machine.sshHost, remote, ...args];
         return (await run("ssh", sshArgs, { timeout: 25_000 })).stdout;
       } catch (error) {
-        const e = error as { code?: number | string; stderr?: string; message: string };
+        const e = error as { code?: number | string; stderr?: string; stdout?: string; message: string };
         if (e.code === 255) throw new RunError("unreachable", lastLine(e.stderr) || "ssh could not connect.");
         if (e.code === 127 || /not found|No such file/.test(String(e.stderr))) {
           throw new RunError("not-installed", `${machine.command} was not found on ${machine.sshHost}.`);
         }
-        throw new RunError("failed", lastLine(e.stderr) || e.message);
+        throw new RunError("failed", lastLine(e.stderr) || lastLine(e.stdout) || e.message);
       }
     },
   };
@@ -86,6 +90,62 @@ function resolveTarget(machine: Machine): Target {
 
 const describe = (error: unknown) => (error instanceof Error ? error.message : String(error));
 const reachOf = (error: unknown): Reach => (error instanceof RunError ? error.reach : "failed");
+
+function parseChecks(raw: unknown): HealthChecks | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const c = raw as Record<string, unknown>;
+  if (Object.keys(c).length === 0) return null;
+  const num = (key: string) => (typeof c[key] === "number" ? (c[key] as number) : null);
+  const bool = (key: string) => (typeof c[key] === "boolean" ? (c[key] as boolean) : null);
+  const str = (key: string) => (typeof c[key] === "string" && c[key] ? (c[key] as string) : null);
+  const sgOk = bool("sg_ok");
+  const sgErr = str("sg_err");
+  const rawState = c.sg_state;
+  const sgState: HealthChecks["sgState"] =
+    rawState === "ok" || rawState === "degraded" || rawState === "down"
+      ? rawState
+      : sgOk === true
+        ? "ok"
+        : sgOk === false
+          ? sgErr?.includes("degraded")
+            ? "degraded"
+            : "down"
+          : null;
+  return {
+    spawnMs: num("spawn_ms"),
+    cpuMs: num("cpu_ms"),
+    slowX: num("slow_x"),
+    sgOk,
+    sgState,
+    sgMs: num("sg_ms"),
+    sgErr,
+    sgMcp: num("sg_mcp"),
+    sgStuck: num("sg_stuck"),
+    dockerOk: bool("docker_ok"),
+    dockerMs: num("docker_ms"),
+    dockerErr: str("docker_err"),
+    vmSkewS: num("vm_skew_s"),
+    vmJumpS: num("vm_jump_s"),
+  };
+}
+
+function parseSlowLane(raw: unknown): SlowLaneThread[] {
+  if (!Array.isArray(raw)) return [];
+  const out: SlowLaneThread[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const r = item as Record<string, unknown>;
+    if (typeof r.id !== "string" || !r.id) continue;
+    const sinceNum = typeof r.since === "number" ? r.since : 0;
+    out.push({
+      id: r.id,
+      shortId: typeof r.shortId === "string" && r.shortId ? r.shortId : r.id.slice(0, 8),
+      title: typeof r.title === "string" ? r.title : "",
+      since: sinceNum > 0 ? new Date(sinceNum * 1000).toISOString() : "",
+    });
+  }
+  return out;
+}
 
 function emptyStatus(machineId: string, host: string, via: Machine["mode"], reach: Reach, error: string): PressureStatus {
   return {
@@ -102,6 +162,8 @@ function emptyStatus(machineId: string, host: string, via: Machine["mode"], reac
     agents: null,
     heavyJobs: null,
     paused: [],
+    checks: null,
+    slowLane: [],
     switches: Object.fromEntries(FEATURES.map(f => [f, true])) as PressureStatus["switches"],
     configErrors: [],
     sampledAt: null,
@@ -150,6 +212,8 @@ export function createHandlers(settings: PluginSettings<typeof machinesSettings.
       paused: Array.isArray(raw.paused)
         ? raw.paused.map(p => ({ pid: Number(p.pid), cmd: String(p.cmd ?? ""), since: Number(p.since) }))
         : [],
+      checks: parseChecks(raw.checks),
+      slowLane: parseSlowLane(raw.slow_lane),
       switches: Object.fromEntries(FEATURES.map(f => [f, switches[f] !== false])) as PressureStatus["switches"],
       configErrors: Array.isArray(raw.config_errors) ? raw.config_errors.map(String) : [],
       sampledAt: typeof raw.ts === "number" ? new Date(raw.ts * 1000).toISOString() : null,
@@ -163,6 +227,34 @@ export function createHandlers(settings: PluginSettings<typeof machinesSettings.
     } catch (error) {
       const current = await status({ machineId });
       return { ...current, error: `Could not switch ${features.join(", ")} ${on ? "on" : "off"}: ${describe(error)}` };
+    }
+    return status({ machineId });
+  }
+
+  async function checksNow({ machineId }: RpcInput<typeof runHealthChecks>): Promise<PressureStatus> {
+    let t: Target;
+    try {
+      t = await target(machineId);
+    } catch (error) {
+      return emptyStatus(machineId, machineId, "local", reachOf(error), describe(error));
+    }
+    let fresh: HealthChecks | null = null;
+    try {
+      fresh = parseChecks(JSON.parse(await t.exec(["checks", "--now", "--json"])));
+    } catch (error) {
+      const current = await status({ machineId });
+      return { ...current, error: `Could not run health checks: ${describe(error)}` };
+    }
+    const current = await status({ machineId });
+    return fresh ? { ...current, checks: fresh } : current;
+  }
+
+  async function slow({ machineId, id, slow: add }: RpcInput<typeof setSlowLane>): Promise<PressureStatus> {
+    try {
+      await (await target(machineId)).exec([add ? "slow" : "fast", id]);
+    } catch (error) {
+      const current = await status({ machineId });
+      return { ...current, error: describe(error) };
     }
     return status({ machineId });
   }
@@ -198,5 +290,5 @@ export function createHandlers(settings: PluginSettings<typeof machinesSettings.
     return archived({ machineId });
   }
 
-  return { status, set, archived, restore };
+  return { status, set, checksNow, slow, archived, restore };
 }
