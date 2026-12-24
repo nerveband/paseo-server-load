@@ -91,7 +91,7 @@ CORE_FEATURES = ("gate", "pause", "reap", "archive", "checks")   # what `all` me
 FEATURES = CORE_FEATURES + ("memlog",)                # memlog is opt-in
 MEMLOG_TOP_OTHER = 10
 LOG = os.path.join(HOME, "Library/Logs/server-pressure.log")
-PASEO = shutil.which("paseo") or os.path.join(HOME, ".local/bin/paseo")
+PASEO = ("/opt/homebrew/bin/paseo" if os.path.isfile("/opt/homebrew/bin/paseo") else None) or shutil.which("paseo") or os.path.join(HOME, ".local/bin/paseo")
 PAGE = 16384
 
 # Thresholds. memorystatus_level is the kernel's "% memory available".
@@ -637,7 +637,7 @@ def cmd_restore(args):
     if not args:
         print("usage: server-pressure restore <agent id or prefix>")
         return 2
-    res = subprocess.run([PASEO, "agent", "reload", args[0]], capture_output=True, text=True, timeout=120)
+    res = subprocess.run([PASEO, "agent", "reload", args[0], *paseo_host_args()], capture_output=True, text=True, timeout=120)
     log("restore agent %s: %s" % (args[0], "ok" if res.returncode == 0 else "failed"))
     sys.stdout.write(res.stdout)
     sys.stderr.write(res.stderr)
@@ -1195,7 +1195,7 @@ def agent_trees(ids, report_ambiguous=False):
     if not clis:
         return ({}, set()) if report_ambiguous else {}
     try:
-        agents = json.loads(sh(PASEO, "ls", "-g", "--background", "--json", timeout=30))
+        agents = json.loads(sh(PASEO, "ls", "-g", "--background", "--json", *paseo_host_args(), timeout=30))
     except ValueError:
         return ({}, set()) if report_ambiguous else {}
     matched, ambig_ids = match_clis(clis, procs, agents)
@@ -1576,7 +1576,7 @@ def memlog_tick(st):
     agents = []
     if clis:
         try:
-            agents = json.loads(sh(PASEO, "ls", "-g", "--background", "--json", timeout=30))
+            agents = json.loads(sh(PASEO, "ls", "-g", "--background", "--json", *paseo_host_args(), timeout=30))
         except ValueError:
             agents = []
     files = open_files(clis)
@@ -1726,7 +1726,7 @@ def disk_paths():
 def thread_counts(paths):
     """path -> (all Paseo threads whose folder is inside it, those created in the last 30 days)."""
     try:
-        agents = json.loads(sh(PASEO, "ls", "-g", "-a", "--background", "--json", timeout=60))
+        agents = json.loads(sh(PASEO, "ls", "-g", "-a", "--background", "--json", *paseo_host_args(), timeout=60))
     except ValueError:
         agents = []
     cutoff = time.time() - 30 * 86400
