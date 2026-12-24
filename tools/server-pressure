@@ -536,9 +536,25 @@ def idle_hours(rec):
     return iso_age_h(rec.get("lastActivityAt") or rec.get("updatedAt")) if rec else None
 
 
+def paseo_host_args():
+    """Return ['--host', ownerEndpoint] for local 0600 owner socket so password-protected daemons work unattended."""
+    if os.environ.get("PASEO_HOST") or os.environ.get("PASEO_PASSWORD"):
+        return []
+    ep_file = os.path.join(HOME, ".paseo", "worker-owner-endpoint.json")
+    try:
+        with open(ep_file) as f:
+            sock = (json.load(f) or {}).get("ownerEndpoint") or ""
+        if sock and os.path.exists(sock):
+            return ["--host", sock]
+    except (OSError, ValueError):
+        pass
+    return []
+
+
 def archive_idle_agents():
     """Archive idle subagents. Threads you started are never archived automatically."""
-    out = sh(PASEO, "ls", "-g", "--background", "--json", timeout=60)
+    host_args = paseo_host_args()
+    out = sh(PASEO, "ls", "-g", "--background", "--json", *host_args, timeout=60)
     try:
         agents = json.loads(out)
     except ValueError:
@@ -558,7 +574,7 @@ def archive_idle_agents():
         parent_idle = idle_hours(agent_record(parent_id))
         if parent_idle is not None and parent_idle < ARCHIVE_SUBAGENT_IDLE_H:
             continue
-        sh(PASEO, "archive", a["id"], "-q", timeout=60)
+        sh(PASEO, "archive", a["id"], "-q", *host_args, timeout=60)
         ledger_add(a, rec, "subagent idle %.0fh" % idle_h)
         log("archive subagent %s idle %.0fh: %s" % (a["shortId"], idle_h, a["name"][:80]))
 
